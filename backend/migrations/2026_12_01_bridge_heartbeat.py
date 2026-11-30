@@ -1,4 +1,4 @@
-"""Additive migration: standalone Windows Bridge heartbeat table.
+r"""Additive migration: standalone Windows Bridge heartbeat table.
 
 STATUS: PREPARED ONLY.
     Importing this module does NOTHING. Nothing wires it into application
