@@ -8,6 +8,7 @@ import ssl
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 from .config import BridgeConfig, ConfigError, get_erp_token
@@ -29,6 +30,7 @@ class Forwarder:
         self._retried = 0
         self._failed_review = 0
         self._credential_reloads = 0
+        self._last_success_at: datetime | None = None
 
     @property
     def running(self) -> bool:
@@ -154,12 +156,14 @@ class Forwarder:
                                   http_status=http_status, response=response)
             self.log.info("[%s] ERP accepted: %s", uid, erp_status or "PROCESSED")
             self._sent += 1
+            self._last_success_at = datetime.now(timezone.utc)
             return "ACKED"
         if http_status == 200 and erp_status == "DUPLICATE":
             self.store.mark_duplicate(uid, erp_status=erp_status,
                                       http_status=http_status, response=response)
             self.log.info("[%s] ERP duplicate (already recorded)", uid)
             self._sent += 1
+            self._last_success_at = datetime.now(timezone.utc)
             return "ACKED_DUPLICATE"
         if erp_status == "FAILED" or http_status in (400, 404, 422):
             error = f"ERP rejected transaction: HTTP {http_status} {erp_status}"
@@ -254,4 +258,7 @@ class Forwarder:
             "retries": self._retried,
             "failed_review": self._failed_review,
             "credential_reloads": self._credential_reloads,
+            "last_successful_sync_at": (
+                self._last_success_at.isoformat() if self._last_success_at else None
+            ),
         }

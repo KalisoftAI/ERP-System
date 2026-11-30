@@ -45,6 +45,7 @@ class TcpReceiver:
         }
         self._recent: deque[str] = deque(maxlen=25)
         self._last_peer = ""
+        self._last_frame_at: datetime | None = None
 
     @property
     def running(self) -> bool:
@@ -177,6 +178,7 @@ class TcpReceiver:
                     with self._lock:
                         self._counters["frames_received"] += 1
                         self._last_peer = peer
+                        self._last_frame_at = received_at
                     self._event(f"frame peer={peer} bytes={len(raw)}")
                     try:
                         self._call_on_frame(raw, peer, received_at)
@@ -253,6 +255,14 @@ class TcpReceiver:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            client_ips: list[str] = []
+            for client in self._clients:
+                try:
+                    ip = client.getpeername()[0]
+                except OSError:
+                    continue
+                if ip not in client_ips:
+                    client_ips.append(ip)
             return {
                 "running": self.running,
                 "host": self.config.server.host,
@@ -260,5 +270,9 @@ class TcpReceiver:
                 "allowed_client_ips": list(self.config.server.allowed_client_ips),
                 "counters": dict(self._counters),
                 "last_peer": self._last_peer,
+                "last_frame_received_at": (
+                    self._last_frame_at.isoformat() if self._last_frame_at else None
+                ),
+                "client_ips": client_ips,
                 "recent_events": list(self._recent),
             }

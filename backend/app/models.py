@@ -1369,6 +1369,43 @@ class WeighingTransaction(Base):
     net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
+class BridgeHeartbeat(Base):
+    """Latest self-reported status of the standalone office-PC Windows Bridge.
+
+    One current row per ``bridge_id``, upserted by the authenticated
+    ``POST /production/machine/bridge/heartbeat`` endpoint. This table NEVER
+    stores credentials, raw weighing frames or transaction payloads — only
+    operational health metadata used by the Machine Integration dashboard.
+    Timestamps are stored UTC-naive, like the rest of the ERP.
+    """
+
+    __tablename__ = "bridge_heartbeats"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bridge_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    bridge_version: Mapped[str] = mapped_column(String(40), default="")
+    # Instant (UTC) at which the ERP accepted the latest heartbeat.
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    service_running: Mapped[bool] = mapped_column(Boolean, default=False)
+    tcp_listener_running: Mapped[bool] = mapped_column(Boolean, default=False)
+    tcp_host: Mapped[str] = mapped_column(String(60), default="")
+    tcp_port: Mapped[int] = mapped_column(Integer, default=0)
+    # JSON array of currently connected TCP client IPs (e.g. the converter).
+    connected_client_ips: Mapped[str] = mapped_column(Text, default="[]")
+    last_frame_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_weight_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_erp_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    queue_pending: Mapped[int] = mapped_column(Integer, default=0)
+    queue_in_flight: Mapped[int] = mapped_column(Integer, default=0)
+    queue_failed: Mapped[int] = mapped_column(Integer, default=0)
+    queue_review: Mapped[int] = mapped_column(Integer, default=0)
+    queue_total: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
 class ProductionRecord(Base):
     """One weighed box (packing-slip equivalent) stored permanently.
 

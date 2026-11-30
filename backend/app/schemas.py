@@ -1601,3 +1601,73 @@ class MachineConfigIn(BaseModel):
     @classmethod
     def _upper_type(cls, v):
         return str(v or "NONE").strip().upper()
+
+
+class BridgeHeartbeatQueueIn(BaseModel):
+    """Queue counters exactly as reported by the Bridge's SQLite store."""
+
+    pending: int = Field(default=0, ge=0)
+    in_flight: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    review: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
+
+
+class BridgeHeartbeatIn(BaseModel):
+    """Health payload sent by the standalone Windows Bridge.
+
+    Receive-only monitoring: accepting a heartbeat NEVER creates weighing
+    transactions, production records or stock movements. All instants are
+    UTC; aware input is normalized to UTC-naive (ERP storage convention) and
+    naive input is treated as already-UTC.
+    """
+
+    bridge_version: str = Field(default="", max_length=40)
+    service_running: bool = False
+    tcp_listener_running: bool = False
+    tcp_host: str = Field(default="", max_length=60)
+    tcp_port: int = Field(default=0, ge=0, le=65535)
+    connected_client_ips: list[str] = Field(default_factory=list, max_length=32)
+    last_frame_received_at: Optional[datetime] = None
+    last_weight_received_at: Optional[datetime] = None
+    last_successful_erp_sync_at: Optional[datetime] = None
+    queue: BridgeHeartbeatQueueIn = Field(default_factory=BridgeHeartbeatQueueIn)
+
+    @field_validator("connected_client_ips", mode="before")
+    @classmethod
+    def _normalize_client_ips(cls, v):
+        if not isinstance(v, (list, tuple)):
+            return []
+        out: list[str] = []
+        for item in v:
+            ip = str(item or "").strip()[:45]
+            if ip and ip not in out:
+                out.append(ip)
+        return out[:32]
+
+    @field_validator(
+        "last_frame_received_at", "last_weight_received_at",
+        "last_successful_erp_sync_at", mode="before",
+    )
+    @classmethod
+    def _parse_instant(cls, v):
+        if v is None or v == "":
+            return None
+        if isinstance(v, str):
+            text = v.strip()
+            if not text:
+                return None
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return v
+
+    @field_validator(
+        "last_frame_received_at", "last_weight_received_at",
+        "last_successful_erp_sync_at", mode="after",
+    )
+    @classmethod
+    def _instant_as_utc_naive(cls, v):
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            return v          # Bridge always sends UTC; never shift
+        return v.astimezone(timezone.utc).replace(tzinfo=None)

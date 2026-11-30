@@ -9,9 +9,12 @@ from typing import Any
 from . import __version__
 from .config import BridgeConfig
 from .forwarder import Forwarder
+from .heartbeat import HeartbeatSender
 from .logging_setup import configure_logging
 from .parser import make_transaction_id, parse_frame
-from .queue import QueueStore
+from .queue import (
+    FAILED_REVIEW, IN_FLIGHT, PARSE_FAILED_REVIEW, PENDING, QueueStore,
+)
 from .tcp_server import TcpReceiver
 
 
@@ -27,9 +30,11 @@ class WeighingBridge:
             config, self.log, on_frame=self.handle_frame,
             on_incomplete=self.handle_incomplete,
         )
+        self.heartbeat = HeartbeatSender(config, self.log, self.heartbeat_payload)
         self._received = 0
         self._duplicates = 0
         self._parse_errors = 0
+        self._last_weight_received_at: datetime | None = None
         self._counter_lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -53,6 +58,9 @@ class WeighingBridge:
             if payload is not None and not payload.get("weighed_at"):
                 payload["weighed_at"] = first_received_at.isoformat()
                 payload["weighed_at_source"] = "BRIDGE_RECEIVED"
+            if payload is not None:
+                with self._counter_lock:
+                    self._last_weight_received_at = datetime.now(timezone.utc)
         except Exception as exc:
             parse_error = f"{type(exc).__name__}: {exc}"
             with self._counter_lock:
@@ -92,11 +100,17 @@ class WeighingBridge:
         # prevent raw frames from being persisted in the SQLite queue.
         self.tcp.start()
         self.forwarder.start()
+        # Monitoring only: heartbeat failure must never affect the workflow.
+        try:
+            self.heartbeat.start()
+        except Exception as exc:
+            self.log.warning("Heartbeat thread did not start: %s", exc)
         self.log.info("Kalika Weighing Bridge %s started", __version__)
         return self.status()
 
     def stop(self) -> dict[str, Any]:
         self.log.info("Stopping Kalika Weighing Bridge")
+        self.heartbeat.stop()
         self.tcp.stop()
         self.forwarder.stop()
         self._stop.set()
@@ -111,11 +125,42 @@ class WeighingBridge:
             "version": __version__,
             "tcp": self.tcp.status(),
             "forwarder": self.forwarder.stats(),
+            "heartbeat": self.heartbeat.stats(),
             "queue": self.store.stats(),
             "received": received,
             "local_duplicates": duplicates,
             "parse_errors": parse_errors,
             "dry_run": self.config.queue.dry_run,
+        }
+
+    def heartbeat_payload(self) -> dict[str, Any]:
+        """Health snapshot posted to the ERP heartbeat endpoint (UTC)."""
+        tcp = self.tcp.status()
+        forwarder = self.forwarder.stats()
+        queue = self.store.stats()
+        counts = queue.get("counts", {})
+        with self._counter_lock:
+            last_weight = self._last_weight_received_at
+        return {
+            "bridge_version": __version__,
+            "service_running": True,
+            "tcp_listener_running": bool(tcp.get("running")),
+            "tcp_host": tcp.get("host") or self.config.server.host,
+            "tcp_port": int(tcp.get("port") or self.config.server.port),
+            "connected_client_ips": list(tcp.get("client_ips") or []),
+            "last_frame_received_at": tcp.get("last_frame_received_at"),
+            "last_weight_received_at": (
+                last_weight.isoformat() if last_weight else None
+            ),
+            "last_successful_erp_sync_at": forwarder.get("last_successful_sync_at"),
+            "queue": {
+                "pending": int(counts.get(PENDING, 0)),
+                "in_flight": int(counts.get(IN_FLIGHT, 0)),
+                "failed": int(counts.get(FAILED_REVIEW, 0)),
+                "review": int(counts.get(PARSE_FAILED_REVIEW, 0)),
+                "total": int(queue.get("total", 0)),
+            },
+            "sent_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         }
 
     def run_forever(self) -> None:

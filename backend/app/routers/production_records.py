@@ -33,9 +33,13 @@ from ..config import settings
 from ..crud import get_or_404, write_audit
 from ..database import get_db
 from ..models import (
-    MachineConnection, ProductionRecord, TareWeightSetting, WeighingTransaction,
+    BridgeHeartbeat, MachineConnection, ProductionRecord, TareWeightSetting,
+    WeighingTransaction,
 )
-from ..schemas import MachineConfigIn, TareWeightSettingIn, TareWeightSettingUpdate, WeighingTransactionIn
+from ..schemas import (
+    BridgeHeartbeatIn, MachineConfigIn, TareWeightSettingIn,
+    TareWeightSettingUpdate, WeighingTransactionIn,
+)
 from ..services import machine_integration as mi
 from ..services import weighing_service as ws
 from ..services import weighing_tcp
@@ -294,6 +298,11 @@ def machine_status(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
         },
         "last_transaction": _serialize_txn(last_txn) if last_txn else None,
         "last_record": _serialize_record(last_record) if last_record else None,
+        # PRIMARY production connection status: the standalone office-PC
+        # Windows Bridge, fed by its authenticated heartbeat.
+        "bridge": _bridge_status_block(db, conn),
+        # Optional internal ERP TCP receiver (separate; not used by the
+        # standalone Bridge integration).
         "receiver": weighing_tcp.weighing_tcp_receiver.status(),
         "integration_note": (
             "TCP receiver listens for the Galaxy BS44 print stream forwarded by "
@@ -471,6 +480,162 @@ def receive_bridge_transaction(
     )
     mi.mark_seen(db, conn)
     return _bridge_result_response(result)
+
+
+# ---------------------------------------------------------------------------
+# Standalone Windows Bridge heartbeat (monitoring only — never ingests weights)
+# ---------------------------------------------------------------------------
+BRIDGE_STALE_AFTER_SECONDS = 90
+
+
+def _bridge_status_block(db: Session, conn: MachineConnection | None) -> dict:
+    """Live health of the standalone office-PC Windows Bridge.
+
+    Freshness rule: a heartbeat older than BRIDGE_STALE_AFTER_SECONDS (or no
+    heartbeat at all) is reported as Disconnected and NEVER shown as live.
+    Bridge process health, TCP listener health, converter connectivity,
+    weighing activity and ERP sync are reported as separate facts.
+    """
+    converter_ip = ""
+    if conn is not None and (conn.connection_type or "").upper() == "TCP_IP":
+        try:
+            cfg = json.loads(conn.config_json) if conn.config_json else {}
+        except (ValueError, TypeError):
+            cfg = {}
+        converter_ip = str(cfg.get("ip_address") or "").strip()
+
+    hb = db.scalars(
+        select(BridgeHeartbeat).order_by(BridgeHeartbeat.updated_at.desc()).limit(1)
+    ).first()
+
+    base = {
+        "available": False,
+        "stale": True,
+        "age_seconds": None,
+        "bridge_connected": False,
+        "bridge_state": "disconnected",
+        "service_running": False,
+        "tcp_listener_state": "unknown",
+        "converter_state": "unknown",
+        "bridge_id": None,
+        "bridge_version": None,
+        "tcp_host": None,
+        "tcp_port": None,
+        "converter_ip": converter_ip or None,
+        "connected_client_ips": [],
+        "last_heartbeat_at": None,
+        "last_frame_received_at": None,
+        "last_weight_received_at": None,
+        "last_erp_sync_at": None,
+        "queue": {"pending": 0, "in_flight": 0, "failed": 0, "review": 0, "total": 0},
+        "note": (
+            "Standalone office-PC Windows Bridge is the production weighing "
+            "path. The TCP Receiver card below is the optional internal ERP "
+            "listener and is not used by the standalone Bridge integration."
+        ),
+    }
+    if hb is None:
+        return base
+
+    now = datetime.utcnow()
+    age = max(0.0, (now - hb.last_heartbeat_at).total_seconds())
+    fresh = age <= BRIDGE_STALE_AFTER_SECONDS
+    bridge_connected = bool(fresh and hb.service_running)
+    try:
+        clients = [str(ip) for ip in json.loads(hb.connected_client_ips or "[]")]
+    except (ValueError, TypeError):
+        clients = []
+
+    if not fresh:
+        listener_state = "unknown"
+        converter_state = "unknown"
+    else:
+        listener_state = "listening" if hb.tcp_listener_running else "not_listening"
+        if bridge_connected and hb.tcp_listener_running:
+            if converter_ip:
+                converter_connected = converter_ip in clients
+            else:
+                converter_connected = bool(clients)
+            converter_state = "connected" if converter_connected else "disconnected"
+        elif bridge_connected:
+            converter_state = "disconnected"
+        else:
+            converter_state = "disconnected"
+
+    base.update({
+        "available": True,
+        "stale": not fresh,
+        "age_seconds": round(age, 1),
+        "bridge_connected": bridge_connected,
+        "bridge_state": "connected" if bridge_connected else "disconnected",
+        "service_running": bool(hb.service_running),
+        "tcp_listener_running": bool(hb.tcp_listener_running),
+        "tcp_listener_state": listener_state,
+        "converter_state": converter_state,
+        "bridge_id": hb.bridge_id,
+        "bridge_version": hb.bridge_version or "",
+        "tcp_host": hb.tcp_host or "",
+        "tcp_port": hb.tcp_port,
+        "connected_client_ips": clients,
+        "last_heartbeat_at": _iso_utc(hb.last_heartbeat_at),
+        "last_frame_received_at": _iso_utc(hb.last_frame_received_at),
+        "last_weight_received_at": _iso_utc(hb.last_weight_received_at),
+        "last_erp_sync_at": _iso_utc(hb.last_erp_sync_at),
+        "queue": {
+            "pending": hb.queue_pending,
+            "in_flight": hb.queue_in_flight,
+            "failed": hb.queue_failed,
+            "review": hb.queue_review,
+            "total": hb.queue_total,
+        },
+    })
+    return base
+
+
+@router.post("/machine/bridge/heartbeat", response_model=dict)
+def receive_bridge_heartbeat(
+    body: BridgeHeartbeatIn,
+    db: Annotated[Session, Depends(get_db)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_bridge_id: Annotated[str | None, Header(alias="X-Bridge-Id")] = None,
+):
+    """Authenticated health ping from the standalone office-PC Windows Bridge.
+
+    Monitoring only: accepting a heartbeat NEVER creates weighing
+    transactions, production records or inventory movements. Authentication
+    reuses the same Bridge service credential as the transaction endpoint;
+    the payload itself carries no credentials or raw weighing frames.
+    """
+    _validate_bridge_token(authorization)
+    bridge_id = (x_bridge_id or "").strip()[:80]
+    if not bridge_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "X-Bridge-Id header is required")
+
+    now = datetime.utcnow()
+    hb = db.scalars(
+        select(BridgeHeartbeat).where(BridgeHeartbeat.bridge_id == bridge_id)
+    ).first()
+    if hb is None:
+        hb = BridgeHeartbeat(bridge_id=bridge_id, last_heartbeat_at=now)
+        db.add(hb)
+    hb.bridge_version = body.bridge_version.strip()[:40]
+    hb.last_heartbeat_at = now
+    hb.service_running = bool(body.service_running)
+    hb.tcp_listener_running = bool(body.tcp_listener_running)
+    hb.tcp_host = body.tcp_host.strip()[:60]
+    hb.tcp_port = int(body.tcp_port)
+    hb.connected_client_ips = json.dumps(body.connected_client_ips)
+    hb.last_frame_received_at = body.last_frame_received_at
+    hb.last_weight_received_at = body.last_weight_received_at
+    hb.last_erp_sync_at = body.last_successful_erp_sync_at
+    hb.queue_pending = body.queue.pending
+    hb.queue_in_flight = body.queue.in_flight
+    hb.queue_failed = body.queue.failed
+    hb.queue_review = body.queue.review
+    hb.queue_total = body.queue.total
+    db.commit()
+    return {"status": "OK", "bridge_id": bridge_id, "received_at": _iso_utc(now)}
 
 
 @router.get("/machine/transactions", response_model=dict)

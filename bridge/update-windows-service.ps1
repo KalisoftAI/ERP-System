@@ -1,7 +1,10 @@
 param(
     [string]$InstallDir = "C:\Program Files\Kalika\WeighingBridge",
     [string]$DataDir = "C:\ProgramData\Kalika\WeighingBridge",
-    [string]$ServiceName = "KalikaWeighingBridge"
+    [string]$ServiceName = "KalikaWeighingBridge",
+    [int]$TcpPort = 8234,
+    [int]$HeartbeatTimeoutSeconds = 120,
+    [switch]$SkipHeartbeatCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,6 +66,46 @@ function Stop-ServiceAndWait {
     Wait-ServiceStatus -Name $Name -Expected "Stopped"
 }
 
+function Assert-TcpListening {
+    param([int]$Port, [int]$TimeoutSeconds = 30)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($listener) {
+            return
+        }
+        Start-Sleep -Seconds 1
+    }
+    throw "TCP port $Port is not listening after service start."
+}
+
+function Assert-HeartbeatDelivered {
+    param([string]$DataDir, [datetime]$Since, [int]$TimeoutSeconds = 120)
+    $logFile = Join-Path $DataDir "logs\bridge.log"
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+            $lines = Get-Content -LiteralPath $logFile -Tail 300 -ErrorAction SilentlyContinue
+            foreach ($line in $lines) {
+                if ($line -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ .*Heartbeat delivered') {
+                    try {
+                        $stamp = [datetime]::ParseExact($Matches[1],
+                            'yyyy-MM-dd HH:mm:ss', $null)
+                    }
+                    catch {
+                        continue
+                    }
+                    if ($stamp -ge $Since) {
+                        return
+                    }
+                }
+            }
+        }
+        Start-Sleep -Seconds 3
+    }
+    throw "No heartbeat delivery logged within ${TimeoutSeconds}s of service start."
+}
+
 function Copy-Contents {
     param([string]$Source, [string]$Destination)
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
@@ -103,6 +146,7 @@ if (-not $serviceExists) {
     throw "Service '$ServiceName' is not installed. Run install-windows-service.ps1 first."
 }
 $wasRunning = $service.Status -eq "Running"
+$updateStart = Get-Date
 
 # Backup root is a sibling of DataDir so copying DataDir cannot include itself.
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -145,6 +189,11 @@ try {
     if ($wasRunning) {
         Start-Service -Name $ServiceName -ErrorAction Stop
         Wait-ServiceStatus -Name $ServiceName -Expected "Running"
+        Assert-TcpListening -Port $TcpPort
+        if (-not $SkipHeartbeatCheck) {
+            Assert-HeartbeatDelivered -DataDir $DataDir `
+                -Since $updateStart -TimeoutSeconds $HeartbeatTimeoutSeconds
+        }
     }
     else {
         Wait-ServiceStatus -Name $ServiceName -Expected "Stopped"

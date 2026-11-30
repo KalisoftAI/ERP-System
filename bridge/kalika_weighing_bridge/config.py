@@ -45,10 +45,22 @@ class ErpConfig:
     bridge_id: str = "office-pc-bs44"
     timeout_seconds: float = 15.0
     verify_tls: bool = True
+    heartbeat_interval_seconds: float = 30.0
 
     @property
     def url(self) -> str:
         return self.base_url.rstrip("/") + "/" + self.api_path.lstrip("/")
+
+    @property
+    def heartbeat_url(self) -> str:
+        """Monitoring endpoint derived from the transactions API path prefix.
+
+        ``/production/machine/bridge/transactions`` maps to the sibling
+        ``/production/machine/bridge/heartbeat`` without a separate config
+        value to keep in sync.
+        """
+        prefix = self.api_path.strip().rstrip("/").rsplit("/", 1)[0]
+        return self.base_url.rstrip("/") + prefix + "/heartbeat"
 
 
 @dataclass(frozen=True)
@@ -157,11 +169,17 @@ def load_config(path: str | Path) -> BridgeConfig:
         timeout_seconds=float(erp_raw.get("timeout_seconds", ErpConfig.timeout_seconds)),
         verify_tls=_as_bool(erp_raw.get("verify_tls", ErpConfig.verify_tls),
                             "erp.verify_tls"),
+        heartbeat_interval_seconds=float(erp_raw.get(
+            "heartbeat_interval_seconds", ErpConfig.heartbeat_interval_seconds)),
     )
     if erp.token_provider not in {"env", "dpapi", "text", "none"}:
         raise ConfigError(f"Unknown erp.token_provider: {erp.token_provider}")
     if erp.timeout_seconds <= 0:
         raise ConfigError("erp.timeout_seconds must be positive")
+    if not 5.0 <= erp.heartbeat_interval_seconds <= 3600.0:
+        raise ConfigError(
+            "erp.heartbeat_interval_seconds must be between 5 and 3600"
+        )
 
     queue = QueueConfig(
         db_path=_resolve(base, queue_raw.get("db_path", QueueConfig.db_path)),

@@ -724,6 +724,24 @@ export function MachineIntegrationTab() {
   const conn = status?.connection
   const counters = status?.counters || {}
   const receiver = status?.receiver || null
+  const bridge = status?.bridge || null
+  const toIst = (v) => (v ? new Date(v).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true }) : '—')
+  const OFFICE_PC_IP = '192.168.0.201'
+  const BRIDGE_BADGE = {
+    connected: 'bg-green-100 text-green-700',
+    disconnected: 'bg-red-100 text-red-600',
+    unknown: 'bg-slate-100 text-slate-600',
+  }
+  const LISTENER_BADGE = {
+    listening: 'bg-green-100 text-green-700',
+    not_listening: 'bg-red-100 text-red-600',
+    unknown: 'bg-slate-100 text-slate-600',
+  }
+  const CONVERTER_LABEL = {
+    connected: 'Converter Connected',
+    disconnected: 'Bridge Online – Converter Disconnected',
+    unknown: 'Unknown (bridge stale)',
+  }
   const receiverCounters = receiver?.counters || {}
   const placeholders = conn?.config_placeholders || []
 
@@ -752,10 +770,92 @@ export function MachineIntegrationTab() {
         <StatCard label="Failed" value={counters.failed ?? '—'} icon={AlertTriangle} iconClass="bg-red-50 text-red-600" valueClass={counters.failed ? 'text-red-600' : ''} />
       </div>
 
+      {/* Standalone office-PC Windows Bridge — PRIMARY production path. */}
+      <Card
+        title="Standalone Weighing Bridge Status"
+        subtitle="Production path — office-PC Windows Bridge (separate from the optional internal TCP receiver below)"
+        actions={
+          <button onClick={loadStatus} className="btn btn-secondary">
+            <RefreshCw size={14} /> Refresh
+          </button>
+        }
+      >
+        {!bridge ? (
+          <div className="text-sm text-slate-500">No heartbeat received yet.</div>
+        ) : bridge.available === false ? (
+          <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 text-sm">
+            No heartbeat received yet. Start the Windows Bridge service on the office PC.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {bridge.stale && (
+              <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-sm">
+                <b>Disconnected / Stale</b> — last seen {toIst(bridge.last_heartbeat_at)}
+                {bridge.bridge_version ? ` (v${bridge.bridge_version})` : ''}. Showing last known data only.
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-xs text-slate-500 mb-1">Windows Bridge</div>
+                <Badge className={BRIDGE_BADGE[bridge.bridge_state] || BRIDGE_BADGE.unknown} dot>
+                  {bridge.bridge_state === 'connected' ? 'Connected' : 'Disconnected'}
+                </Badge>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-xs text-slate-500 mb-1">Converter</div>
+                <Badge className={BRIDGE_BADGE[bridge.converter_state === 'connected' ? 'connected' : bridge.converter_state === 'unknown' ? 'unknown' : 'disconnected']} dot>
+                  {CONVERTER_LABEL[bridge.converter_state] || 'Unknown'}
+                </Badge>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-xs text-slate-500 mb-1">TCP Listener</div>
+                <Badge className={LISTENER_BADGE[bridge.tcp_listener_state] || LISTENER_BADGE.unknown} dot>
+                  {bridge.tcp_listener_state === 'listening' ? 'Listening' : bridge.tcp_listener_state === 'not_listening' ? 'Not Listening' : 'Unknown'}
+                </Badge>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-xs text-slate-500 mb-1">Bridge ID</div>
+                <div className="font-medium text-sm">{bridge.bridge_id || '—'}</div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+              <div><span className="text-slate-500 block">Bridge Version</span><span className="font-medium">{bridge.bridge_version || '—'}</span></div>
+              <div><span className="text-slate-500 block">Office PC IP</span><span className="font-medium">{OFFICE_PC_IP}</span></div>
+              <div><span className="text-slate-500 block">Converter IP</span><span className="font-medium">{bridge.converter_ip || '—'}</span></div>
+              <div><span className="text-slate-500 block">TCP Port</span><span className="font-medium">{bridge.tcp_port ?? '—'}</span></div>
+              <div><span className="text-slate-500 block">Last Heartbeat</span><span className="font-medium">{toIst(bridge.last_heartbeat_at)}</span></div>
+              <div><span className="text-slate-500 block">Last Frame Received</span><span className="font-medium">{toIst(bridge.last_frame_received_at)}</span></div>
+              <div><span className="text-slate-500 block">Last Weight Received</span><span className="font-medium">{toIst(bridge.last_weight_received_at)}</span></div>
+              <div><span className="text-slate-500 block">Last ERP Sync</span><span className="font-medium">{toIst(bridge.last_erp_sync_at)}</span></div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs border-t border-slate-100 pt-3">
+              <div><span className="text-slate-500 block">Pending Queue</span><b>{bridge.queue?.pending ?? 0}</b></div>
+              <div><span className="text-slate-500 block">In Flight</span><b>{bridge.queue?.in_flight ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Failed</span><b className="text-red-600">{bridge.queue?.failed ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Review</span><b>{bridge.queue?.review ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Total</span><b>{bridge.queue?.total ?? 0}</b></div>
+            </div>
+
+            {bridge.connected_client_ips?.length > 0 && (
+              <div className="text-xs text-slate-500">
+                Connected clients: <span className="font-mono">{bridge.connected_client_ips.join(', ')}</span>
+              </div>
+            )}
+
+            {bridge.age_seconds != null && (
+              <div className="text-xs text-slate-400">Heartbeat age: {bridge.age_seconds}s (stale after 90s)</div>
+            )}
+          </div>
+        )}
+      </Card>
+
       {receiver && (
         <Card
           title="TCP Receiver (Galaxy BS44)"
-          subtitle="Opt-in listener — receives the print stream forwarded by USR-TCP232-302"
+          subtitle="Optional internal ERP listener — not used by the standalone Bridge integration above."
           actions={canManage ? (
             <div className="flex items-center gap-2">
               {receiver.running ? (

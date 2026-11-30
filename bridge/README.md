@@ -320,3 +320,26 @@ Before office installation/go-live:
 No migration, firewall change, converter change, Cloud Run deployment,
 production database change, service installation, commit, or push is performed
 by this package.
+
+
+## Heartbeat (Machine Integration dashboard)
+
+The Bridge sends a health heartbeat to the ERP every 30 seconds
+(erp.heartbeat_interval_seconds, default 30; must be 5-3600).
+
+Endpoint: `POST /production/machine/bridge/heartbeat`
+Authentication: same `Authorization: Bearer <token>` + `X-Bridge-Id` as the
+transaction endpoint. Heartbeat requests NEVER create transactions, records or
+stock movements.
+
+Payload fields (all UTC):
+
+- `bridge_version`, `service_running`, `tcp_listener_running`
+- `tcp_host`, `tcp_port`, `connected_client_ips`
+- `last_frame_received_at`, `last_weight_received_at`
+- `last_successful_erp_sync_at`
+- `queue`: `{pending, in_flight, failed, review, total}`
+
+Heartbeat failures are logged and retried with bounded exponential backoff.
+They never interrupt TCP reception, the local SQLite queue or transaction
+forwarding. The service stops the heartbeat thread cleanly on shutdown.
