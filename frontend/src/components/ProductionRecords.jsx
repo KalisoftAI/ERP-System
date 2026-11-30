@@ -1,20 +1,24 @@
 // Box-wise Production Records (weighing machine workflow) — Production page tabs.
 // Covers: Production Records, Production Summary, Tare Weight Settings and
-// Machine Integration. Machine communication is preparation-only; SIMULATION
+// Machine Integration. The TCP receiver is opt-in and monitored here; SIMULATION
 // mode demonstrates the receiving workflow without claiming a real machine.
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Plus, Pencil, RefreshCw, Trash2, Download, Search, Scale, PlugZap,
   FlaskConical, RotateCcw, AlertTriangle, CheckCircle2, Info, Settings,
+  Play, Square, Radio,
 } from 'lucide-react'
 import api, { downloadFile } from '../lib/api'
 import { Card, Modal, Loading, Empty, Badge, StatCard, SearchSelect } from './ui'
 import Table from './Table'
-import { fmtNum } from '../lib/format'
+import { fmtNum, fmtWeighDate, fmtWeighTime } from '../lib/format'
 import { useAuth } from '../context/AuthContext'
 
 const today = () => new Date().toISOString().slice(0, 10)
 const fmtWt = (v) => (v == null ? '—' : `${fmtNum(v)} kg`)
+// Backend already derives these in IST; helpers are a safe fallback for older rows.
+const weighDate = (r) => r.weighing_date || fmtWeighDate(r.weighed_at)
+const weighTime = (r) => r.weighing_time || fmtWeighTime(r.weighed_at)
 
 const SYNC_CLASS = {
   SYNCED: 'bg-green-100 text-green-700',
@@ -36,6 +40,10 @@ const CONN_LABEL = {
   AWAITING_CONFIGURATION: 'Awaiting Configuration',
   CONNECTED: 'Connected',
   DISCONNECTED: 'Disconnected',
+}
+const RECEIVER_CLASS = {
+  running: 'bg-green-100 text-green-700',
+  stopped: 'bg-slate-100 text-slate-600',
 }
 
 export function SyncBadge({ status }) {
@@ -98,7 +106,7 @@ export function ProductionRecordsTab({ products }) {
   useEffect(() => { load() }, [filters])
 
   const openNew = () => {
-    setForm({ production_date: today(), gross_weight: '', box_number: '', barcode: '', size: '', grade: '', micron: '', remark: '', product_id: null, product: '' })
+    setForm({ production_date: today(), gross_weight: '', box_number: '', barcode: '', size: '', core_size_mm: '', grade: '', micron: '', remark: '', product_id: null, product: '' })
     setFormError('')
     setShowForm(true)
   }
@@ -109,6 +117,9 @@ export function ProductionRecordsTab({ products }) {
     if (!String(form.box_number || '').trim()) { setFormError('Box Number is required.'); return }
     const gross = Number(form.gross_weight)
     if (!gross || gross <= 0) { setFormError('Gross Weight must be greater than 0.'); return }
+    const rawCore = form.core_size_mm
+    const core = rawCore === '' || rawCore === null || rawCore === undefined ? null : Number(rawCore)
+    if (core !== null && (!Number.isInteger(core) || core <= 0)) { setFormError('Core Size must be a positive whole number in mm.'); return }
     setSaving(true)
     try {
       await api.post('/production/records', {
@@ -116,6 +127,7 @@ export function ProductionRecordsTab({ products }) {
         product: form.product || '',
         item_code: form.item_code || '',
         size: form.size.trim(),
+        core_size_mm: core,
         grade: form.grade || '',
         micron: form.micron || '',
         production_date: form.production_date || today(),
@@ -158,10 +170,13 @@ export function ProductionRecordsTab({ products }) {
 
   const cols = [
     { key: 'production_date', label: 'Date', render: (r) => r.production_date || '—' },
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="tabular-nums">{weighTime(r)}</span> },
     { key: 'box_number', label: 'Box No', render: (r) => <span className="font-semibold tabular-nums">{r.box_number}</span> },
     { key: 'barcode', label: 'Barcode', render: (r) => <span className="font-mono text-xs">{r.barcode || '—'}</span> },
     { key: 'product_name', label: 'Product', render: (r) => <span className="font-medium">{r.product?.model || r.product_name || '—'}</span> },
-    { key: 'size', label: 'Size', render: (r) => r.size || '—' },
+    { key: 'size', label: 'Film Size', render: (r) => r.size || '—' },
+    { key: 'core_size_mm', label: 'Core', render: (r) => r.core_size_mm ? `${r.core_size_mm} mm` : '—' },
     { key: 'grade', label: 'Grade', render: (r) => r.grade || '—' },
     { key: 'micron', label: 'Micron', render: (r) => r.micron || '—' },
     { key: 'gross_weight', label: 'Gross', render: (r) => <span className="tabular-nums">{fmtWt(r.gross_weight)}</span> },
@@ -320,13 +335,15 @@ export function ProductionRecordsTab({ products }) {
                 }
               }}
             /></div>
-          <div><label className="block text-slate-500 text-xs mb-1">Size <span className="text-red-500">*</span></label>
+          <div><label className="block text-slate-500 text-xs mb-1">Film Size <span className="text-red-500">*</span></label>
             <SearchSelect
               options={sizes.map((s) => ({ id: s, label: s }))}
               value={form.size}
-              placeholder="e.g. 400mm — picks the Tare Weight"
+              placeholder="e.g. 500 — printed film size"
               onChange={(id, manual) => setForm((f) => ({ ...f, size: id || manual }))}
             /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Core Size (mm)</label>
+            <input type="number" min="1" step="1" value={form.core_size_mm ?? ''} onChange={(e) => setForm({ ...form, core_size_mm: e.target.value })} className="input" placeholder="6 / 10 / 12 — optional for legacy settings" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">Grade</label>
             <input value={form.grade || ''} onChange={(e) => setForm({ ...form, grade: e.target.value })} className="input" placeholder="e.g. Higher" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">Micron</label>
@@ -342,7 +359,7 @@ export function ProductionRecordsTab({ products }) {
           <div className="sm:col-span-2"><label className="block text-slate-500 text-xs mb-1">Remark</label>
             <textarea value={form.remark || ''} onChange={(e) => setForm({ ...form, remark: e.target.value })} className="input" rows={2} /></div>
           <div className="sm:col-span-2 text-xs text-slate-400">
-            Net Weight = Gross Weight − Tare Weight (from Tare Weight Settings for the Size). Only Net Weight is posted to Finished Goods stock, exactly once per box.
+            Net Weight = Gross Weight − Tare Weight (from Tare Weight Settings for Film Size + Core Size). Only Net Weight is posted to Finished Goods stock, exactly once per box.
           </div>
         </div>
       </Modal>
@@ -364,6 +381,7 @@ export function ProductionSummaryTab({ products }) {
   const [totals, setTotals] = useState(null)
   const [daily, setDaily] = useState([])
   const [dailyTotals, setDailyTotals] = useState(null)
+  const [txns, setTxns] = useState([])
   const [loading, setLoading] = useState(true)
   const [productId, setProductId] = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -380,12 +398,16 @@ export function ProductionSummaryTab({ products }) {
     return Promise.all([
       api.get('/production/records/size-summary', { params }),
       api.get('/production/records/daily-summary', { params }),
+      api.get('/production/machine/transactions', { params: { page_size: 100 } }),
     ])
-      .then(([s, d]) => {
+      .then(([s, d, t]) => {
         setItems(s.data.items || []); setTotals(s.data.totals || null)
         setDaily(d.data.items || []); setDailyTotals(d.data.totals || null)
+        setTxns(t.data.items || [])
       })
-      .catch(() => { setItems([]); setTotals(null); setDaily([]); setDailyTotals(null) })
+      .catch(() => {
+        setItems([]); setTotals(null); setDaily([]); setDailyTotals(null); setTxns([])
+      })
       .finally(() => setLoading(false))
   }
   useEffect(() => { load() }, [productId, dateFrom, dateTo])
@@ -403,6 +425,19 @@ export function ProductionSummaryTab({ products }) {
     { key: 'total_gross_weight', label: 'Gross Weight', render: (r) => <span className="tabular-nums">{fmtWt(r.total_gross_weight)}</span> },
     { key: 'total_tare_weight', label: 'Tare Weight', render: (r) => <span className="tabular-nums">{fmtWt(r.total_tare_weight)}</span> },
     { key: 'total_net_weight', label: 'Net Weight', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtWt(r.total_net_weight)}</span> },
+  ]
+
+  // Per-transaction activity: includes records still PENDING and failures that
+  // never produced a record. Gross/Tare/Net are ERP snapshots, not estimates.
+  const weighingTxnCols = [
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="tabular-nums">{weighTime(r)}</span> },
+    { key: 'box_number', label: 'Box', render: (r) => <span className="font-medium">{r.box_number || '—'}</span> },
+    { key: 'gross_weight', label: 'Gross', render: (r) => <span className="tabular-nums">{fmtWt(r.gross_weight)}</span> },
+    { key: 'tare_weight', label: 'Tare', render: (r) => <span className="tabular-nums">{fmtWt(r.tare_weight)}</span> },
+    { key: 'net_weight', label: 'Net', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtWt(r.net_weight)}</span> },
+    { key: 'status', label: 'Status', render: (r) => <Badge className={TXN_CLASS[r.status] || 'bg-slate-100 text-slate-600'} dot>{r.status}</Badge> },
+    { key: 'weighed_at_source', label: 'Time Source', render: (r) => <span className="text-xs text-slate-500">{r.weighed_at_source || '—'}</span> },
   ]
 
   return (
@@ -454,6 +489,12 @@ export function ProductionSummaryTab({ products }) {
           )}
       </Card>
 
+      <Card title="Weighing Transactions" subtitle="Per-transaction audit with exact weighing date/time (IST) — includes PENDING and FAILED transactions">
+        {loading ? <Loading /> : txns.length === 0
+          ? <Empty text="No weighing transactions received yet" />
+          : <Table columns={weighingTxnCols} data={txns} keyField="transaction_uid" dense />}
+      </Card>
+
       {/* Legacy movement-based monthly report export (data source unchanged —
           the same report also lives under Reports → Production). */}
       <Card title="Monthly Production Movement Report" subtitle="Quantity-based monthly report from production movements (existing report, export only)">
@@ -490,18 +531,25 @@ export function TareWeightSettingsTab() {
 
   const save = async () => {
     setFormError('')
-    if (!form.size?.trim()) { setFormError('Size is required.'); return }
+    if (!form.size?.trim()) { setFormError('Film Size is required.'); return }
     const tw = Number(form.tare_weight)
     if (!tw || tw <= 0) { setFormError('Tare Weight must be greater than 0.'); return }
+    // Core Size is optional ONLY for legacy settings. A blank value is never
+    // treated as 0, and it never matches a core-specific setting.
+    const rawCore = form.core_size_mm
+    const core = rawCore === '' || rawCore === null || rawCore === undefined ? null : Number(rawCore)
+    if (core !== null && (!Number.isInteger(core) || core <= 0)) {
+      setFormError('Core Size must be a positive whole number in mm (e.g. 6, 10, 12).'); return
+    }
     try {
+      const body = {
+        size: form.size.trim(), core_size_mm: core, tare_weight: tw,
+        uom: form.uom || 'kg', notes: form.notes || '',
+      }
       if (form.id) {
-        await api.patch(`/production/settings/tare-weights/${form.id}`, {
-          size: form.size.trim(), tare_weight: tw, uom: form.uom || 'kg', notes: form.notes || '',
-        })
+        await api.patch(`/production/settings/tare-weights/${form.id}`, body)
       } else {
-        await api.post('/production/settings/tare-weights', {
-          size: form.size.trim(), tare_weight: tw, uom: form.uom || 'kg', notes: form.notes || '',
-        })
+        await api.post('/production/settings/tare-weights', body)
       }
       setShowForm(false); setForm({})
       load()
@@ -511,21 +559,23 @@ export function TareWeightSettingsTab() {
   }
 
   const remove = (r) => {
-    if (!window.confirm(`Delete tare weight setting for size "${r.size}"? Existing production records keep their stored tare value.`)) return
+    const key = `size "${r.size}"${r.core_size_mm ? ` / core ${r.core_size_mm} mm` : ''}`
+    if (!window.confirm(`Delete tare weight setting for ${key}? Existing production records keep their stored tare value.`)) return
     api.delete(`/production/settings/tare-weights/${r.id}`)
       .then(() => load())
       .catch((e) => alert('Delete failed: ' + (e.response?.data?.detail || e.message)))
   }
 
   const cols = [
-    { key: 'size', label: 'Size', render: (r) => <span className="font-medium">{r.size}</span> },
+    { key: 'size', label: 'Film Size', render: (r) => <span className="font-medium">{r.size}</span> },
+    { key: 'core_size_mm', label: 'Core Size', render: (r) => <span className={r.core_size_mm ? 'font-medium' : 'text-slate-400'}>{r.core_size_mm ? `${r.core_size_mm} mm` : '—'}</span> },
     { key: 'tare_weight', label: 'Tare Weight', render: (r) => <span className="font-semibold tabular-nums">{fmtNum(r.tare_weight)} {r.uom}</span> },
     { key: 'is_active', label: 'Status', render: (r) => <Badge className={r.is_active ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'} dot>{r.is_active ? 'Active' : 'Inactive'}</Badge> },
     { key: 'notes', label: 'Notes', render: (r) => <span className="text-slate-500 text-xs">{r.notes || '—'}</span> },
     { key: 'updated_by', label: 'Updated By', render: (r) => <span className="text-xs text-slate-500">{r.updated_by || '—'}</span> },
     ...(canManage ? [{ key: 'actions', label: '', render: (r) => (
       <div className="flex items-center gap-0.5">
-        <button onClick={() => { setForm({ id: r.id, size: r.size, tare_weight: r.tare_weight, uom: r.uom, notes: r.notes }); setFormError(''); setShowForm(true) }} className="text-slate-400 hover:text-slate-700 p-1 hover:bg-gray-100 rounded" title="Edit"><Pencil size={15} /></button>
+        <button onClick={() => { setForm({ id: r.id, size: r.size, core_size_mm: r.core_size_mm ?? '', tare_weight: r.tare_weight, uom: r.uom, notes: r.notes }); setFormError(''); setShowForm(true) }} className="text-slate-400 hover:text-slate-700 p-1 hover:bg-gray-100 rounded" title="Edit"><Pencil size={15} /></button>
         <button onClick={() => remove(r)} className="text-slate-400 hover:text-red-600 p-1 hover:bg-red-50 rounded" title="Delete"><Trash2 size={14} /></button>
       </div>
     )}] : []),
@@ -536,12 +586,12 @@ export function TareWeightSettingsTab() {
       <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
         <Info size={16} className="mt-0.5 shrink-0" />
         <span>
-          Configure the Less/Tare Weight once per Size. When a weighing transaction arrives, the ERP finds the tare for that Size and calculates
-          <b> Net Weight = Gross Weight − Tare Weight</b>. The applied tare is stored on every production record, so changing these values never alters historical records.
+          Configure the Less/Tare Weight for each <b>Film Size + Core Size</b> pair (S = 6 mm, M = 8 mm, L = 10 mm, XL = 12 mm). When a weighing transaction arrives, the ERP looks up both keys and calculates
+          <b> Net Weight = Gross Weight − Tare Weight</b>. The applied tare is stored on every production record, so changing these values never alters historical records. A missing pair is flagged <b>Tare Missing</b> — no zero or other core&apos;s value is ever substituted. 8 mm core values remain unconfigured until supplied.
         </span>
       </div>
-      <Card title="Tare Weight Settings" subtitle="One tare weight per size — used for Net Weight calculation"
-        actions={canManage ? <button onClick={() => { setForm({ uom: 'kg' }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button> : null}>
+      <Card title="Tare Weight Settings" subtitle="One tare weight per Film Size + Core Size — used for Net Weight calculation"
+        actions={canManage ? <button onClick={() => { setForm({ uom: 'kg', core_size_mm: '' }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button> : null}>
         {loading ? <Loading /> : items.length === 0
           ? <Empty text="No tare weights configured yet — records received for unconfigured sizes are flagged as Tare Missing" />
           : <Table columns={cols} data={items} keyField="id" />}
@@ -555,8 +605,11 @@ export function TareWeightSettingsTab() {
         </>}>
         <div className="grid grid-cols-1 gap-3 text-sm">
           {formError && <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{formError}</div>}
-          <div><label className="block text-slate-500 text-xs mb-1">Size <span className="text-red-500">*</span></label>
-            <input value={form.size || ''} onChange={(e) => setForm({ ...form, size: e.target.value })} className="input" placeholder="e.g. 400mm" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Film Size (mm) <span className="text-red-500">*</span></label>
+            <input value={form.size || ''} onChange={(e) => setForm({ ...form, size: e.target.value })} className="input" placeholder="e.g. 500 (printed Size — no 'mm' suffix)" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Core Size (mm)</label>
+            <input type="number" min="1" step="1" value={form.core_size_mm ?? ''} onChange={(e) => setForm({ ...form, core_size_mm: e.target.value })} className="input" placeholder="6 / 10 / 12 — leave blank for legacy settings" />
+            <p className="text-slate-400 text-[11px] mt-1">Derived from the product suffix (S=6, M=8, L=10, XL=12). 8 mm tare data is pending — do not invent a value.</p></div>
           <div><label className="block text-slate-500 text-xs mb-1">Tare Weight (kg) <span className="text-red-500">*</span></label>
             <input type="number" min="0" step="0.001" value={form.tare_weight ?? ''} onChange={(e) => setForm({ ...form, tare_weight: e.target.value })} className="input" placeholder="e.g. 5" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">UOM</label>
@@ -592,24 +645,40 @@ export function MachineIntegrationTab() {
   const [configMsg, setConfigMsg] = useState('')
   const [simBusy, setSimBusy] = useState(false)
   const [simResult, setSimResult] = useState(null)
+  const [receiverBusy, setReceiverBusy] = useState(false)
+  const [receiverMsg, setReceiverMsg] = useState('')
 
-  const load = () => {
+  // Status-only poll keeps the receiver card live without reloading the inbox.
+  const loadStatus = useCallback(() => api.get('/production/machine/status')
+    .then((s) => {
+      setStatus(s.data)
+      const c = s.data?.connection
+      if (c) {
+        setConfig((prev) => prev && prev._dirty ? prev
+          : { name: c.name, connection_type: c.connection_type, config: c.config || {}, notes: c.notes || '' })
+      }
+    })
+    .catch(() => setStatus(null)), [])
+
+  const load = useCallback(() => {
     setLoading(true)
     return Promise.all([
-      api.get('/production/machine/status'),
+      loadStatus(),
       api.get('/production/machine/transactions', { params: { page_size: 10 } }),
     ])
-      .then(([s, t]) => {
-        setStatus(s.data)
+      .then(([, t]) => {
         setTxns(t.data.items || [])
         setTxnTotal(t.data.total || 0)
-        const c = s.data.connection
-        setConfig((prev) => prev && prev._dirty ? prev : { name: c.name, connection_type: c.connection_type, config: c.config || {}, notes: c.notes || '' })
       })
-      .catch(() => setStatus(null))
+      .catch(() => { setTxns([]); setTxnTotal(0) })
       .finally(() => setLoading(false))
-  }
-  useEffect(() => { load() }, [])
+  }, [loadStatus])
+
+  useEffect(() => {
+    load()
+    const timer = setInterval(loadStatus, 5000)
+    return () => clearInterval(timer)
+  }, [load, loadStatus])
 
   const saveConfig = async () => {
     setConfigMsg('')
@@ -617,10 +686,24 @@ export function MachineIntegrationTab() {
       const payload = { name: config.name, connection_type: config.connection_type, config: config.config || {}, notes: config.notes || '' }
       await api.put('/production/machine/config', payload)
       setConfig({ ...payload, _dirty: false })
-      setConfigMsg('Configuration saved. No connection is opened — the transport activates after the technician provides the machine details.')
+      setConfigMsg('Configuration saved. For TCP-IP, start the receiver below — saving the config does not open the listener.')
       load()
     } catch (e) {
       setConfigMsg(e.response?.data?.detail || e.message)
+    }
+  }
+
+  const controlReceiver = async (action) => {
+    setReceiverBusy(true)
+    setReceiverMsg('')
+    try {
+      const r = await api.post(`/production/machine/receiver/${action}`)
+      setReceiverMsg(`${action === 'start' ? 'Receiver started' : 'Receiver stopped'} on ${r.data.host}:${r.data.port}`)
+      await loadStatus()
+    } catch (e) {
+      setReceiverMsg(e.response?.data?.detail || e.message)
+    } finally {
+      setReceiverBusy(false)
     }
   }
 
@@ -640,9 +723,13 @@ export function MachineIntegrationTab() {
 
   const conn = status?.connection
   const counters = status?.counters || {}
+  const receiver = status?.receiver || null
+  const receiverCounters = receiver?.counters || {}
   const placeholders = conn?.config_placeholders || []
 
   const txnCols = [
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="text-xs tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="text-xs tabular-nums">{weighTime(r)}</span> },
     { key: 'received_at', label: 'Received', render: (r) => <span className="text-xs tabular-nums">{r.received_at ? new Date(r.received_at).toLocaleString() : '—'}</span> },
     { key: 'transaction_uid', label: 'Transaction ID', render: (r) => <span className="font-mono text-xs">{r.transaction_uid}</span> },
     { key: 'source', label: 'Source', render: (r) => <span className="text-xs">{r.source === 'SIMULATION' ? 'Simulation' : r.source === 'MANUAL' ? 'Manual' : 'Machine'}</span> },
@@ -665,10 +752,85 @@ export function MachineIntegrationTab() {
         <StatCard label="Failed" value={counters.failed ?? '—'} icon={AlertTriangle} iconClass="bg-red-50 text-red-600" valueClass={counters.failed ? 'text-red-600' : ''} />
       </div>
 
+      {receiver && (
+        <Card
+          title="TCP Receiver (Galaxy BS44)"
+          subtitle="Opt-in listener — receives the print stream forwarded by USR-TCP232-302"
+          actions={canManage ? (
+            <div className="flex items-center gap-2">
+              {receiver.running ? (
+                <button onClick={() => controlReceiver('stop')} disabled={receiverBusy} className="btn btn-secondary">
+                  <Square size={14} /> {receiverBusy ? 'Working…' : 'Stop Listener'}
+                </button>
+              ) : (
+                <button onClick={() => controlReceiver('start')} disabled={receiverBusy || conn?.connection_type !== 'TCP_IP'}
+                  title={conn?.connection_type !== 'TCP_IP' ? 'Save connection type as TCP_IP first' : ''}
+                  className="btn btn-primary">
+                  <Play size={14} /> {receiverBusy ? 'Working…' : 'Start Listener'}
+                </button>
+              )}
+            </div>
+          ) : <span className="text-xs text-slate-400">Manager/Admin only</span>}
+        >
+          <div className="space-y-3 text-sm">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="font-semibold text-slate-800 font-mono">{receiver.host}:{receiver.port}</div>
+                <div className="text-xs text-slate-500">Encoding {receiver.encoding} · Max frame {receiver.max_frame_bytes} bytes</div>
+              </div>
+              <Badge className={RECEIVER_CLASS[receiver.running ? 'running' : 'stopped']} dot>
+                {receiver.running ? 'Listening' : 'Stopped'}
+              </Badge>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+              <div><span className="text-slate-500 block">Active clients</span><span className="font-medium">{receiver.active_connections ?? '—'}</span></div>
+              <div><span className="text-slate-500 block">Last peer</span><span className="font-medium">{receiver.last_peer || '—'}</span></div>
+              <div><span className="text-slate-500 block">Last activity</span><span className="font-medium">{receiver.last_activity_at ? new Date(receiver.last_activity_at).toLocaleString() : '—'}</span></div>
+              <div><span className="text-slate-500 block">Raw log</span><span className="font-medium truncate" title={receiver.raw_log_path || 'Not configured'}>{receiver.raw_log_path || 'Not configured'}</span></div>
+            </div>
+
+            <div className="grid grid-cols-3 md:grid-cols-6 gap-2 text-xs border-t border-slate-100 pt-3">
+              <div><span className="text-slate-500 block">Chunks</span><b>{receiverCounters.chunks_received ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Frames</span><b>{receiverCounters.frames_received ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Processed</span><b className="text-green-700">{receiverCounters.processed ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Duplicates</span><b className="text-amber-700">{receiverCounters.duplicates ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Failed</span><b className="text-red-600">{receiverCounters.failed ?? 0}</b></div>
+              <div><span className="text-slate-500 block">Parse errors</span><b>{receiverCounters.parse_errors ?? 0}</b></div>
+            </div>
+
+            {receiver.last_error && (
+              <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">
+                <b>Last error:</b> {receiver.last_error}
+              </div>
+            )}
+
+            {receiver.recent_events?.length > 0 && (
+              <div className="border rounded-lg p-3 bg-slate-50">
+                <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2 flex items-center gap-1"><Radio size={13} /> Recent frames</div>
+                <div className="space-y-1 font-mono text-[11px] text-slate-600">
+                  {receiver.recent_events.slice(-4).reverse().map((event, i) => <div key={`${i}-${event}`}>{event}</div>)}
+                </div>
+              </div>
+            )}
+
+            {!receiver.running && conn?.connection_type !== 'TCP_IP' && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 text-xs">
+                Save the connection type as <b>TCP_IP</b> to enable Start, or set <b>WEIGHING_TCP_ENABLED=true</b> at startup with a saved TCP_IP config.
+              </div>
+            )}
+
+            {receiverMsg && (
+              <div className="rounded-lg bg-slate-50 border border-slate-200 text-slate-600 px-3 py-2 text-xs">{receiverMsg}</div>
+            )}
+          </div>
+        </Card>
+      )}
+
       {loading ? <Loading /> : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Connection status */}
-          <Card title="Machine Connection" subtitle="Integration status — no live communication yet">
+          <Card title="Machine Connection" subtitle="Saved integration configuration and last activity">
             {conn ? (
               <div className="space-y-3 text-sm">
                 <div className="flex items-center justify-between">
@@ -688,7 +850,7 @@ export function MachineIntegrationTab() {
                     <div className="text-xs space-y-0.5">
                       <div><span className="text-slate-500">ID:</span> <span className="font-mono">{status.last_transaction.transaction_uid}</span></div>
                       <div><span className="text-slate-500">Box:</span> {status.last_transaction.box_number || '—'} · <span className="text-slate-500">Status:</span> {status.last_transaction.status}</div>
-                      <div><span className="text-slate-500">At:</span> {new Date(status.last_transaction.received_at).toLocaleString()}</div>
+                      <div><span className="text-slate-500">Weighing Date/Time:</span> {weighDate(status.last_transaction)} {weighTime(status.last_transaction)} IST · <span className="text-slate-500">Received:</span> {new Date(status.last_transaction.received_at).toLocaleString()}</div>
                     </div>
                   </div>
                 )}
@@ -771,9 +933,9 @@ export function MachineIntegrationTab() {
       </Card>
 
       <div className="rounded-lg bg-slate-50 border border-slate-200 px-4 py-3 text-xs text-slate-600">
-        <b>Still required from the machine technician:</b> machine make &amp; model, communication protocol (RS232 / USB Serial / TCP-IP / vendor API-SDK),
-        port details (COM port, baud rate, data bits, parity, stop bits — or IP address + TCP port), the exact data format sent per weighing
-        (field order, delimiters, encoding, sample payload) and whether the machine provides a unique Transaction ID.
+        <b>Live-mode checklist:</b> set the converter serial side to <b>9600 8-N-1</b>, flow control <b>None</b>, RFC2217 <b>off</b>; TCP Client → <b>192.168.0.201:8234</b>,
+        PackLen <b>400</b>, Short Connection disabled, heartbeat None. The ERP host needs a static IP and firewall rule for <b>8234</b>.
+        Apply the prepared tare migration, create the common <b>STRETCH FILM</b> item, and leave <b>8 mm</b> tare unconfigured until its value is supplied.
       </div>
     </div>
   )

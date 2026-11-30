@@ -8,7 +8,7 @@
 #
 # Usage:
 #   chmod +x deploy.sh
-#   ./deploy.sh <PROJECT_ID> [REGION] [SERVICE] [IMAGE]
+#   ./deploy.sh <PROJECT_ID> [REGION] [SERVICE] [REPO] [TAG]
 #
 # Defaults:
 #   PROJECT_ID  : gen-lang-client-0132243782   (set below)
@@ -30,6 +30,11 @@ CLOUD_SQL_DB_NAME="${CLOUD_SQL_DB_NAME:-kalika_erp}"             # database
 CLOUD_SQL_DB_USER="${CLOUD_SQL_DB_USER:-kalika_app}"             # app user
 # NOTE: password is NOT read here — set as CLOUD_SQL_DB_PASS env var, or via
 # Secret Manager. The script uses Secret Manager secret "kalika-db-password".
+#
+# Standalone Bridge credential: configure at least one Secret Manager secret.
+#   WEIGHING_BRIDGE_TOKEN_SHA256_SECRET (recommended, 64 hex chars)
+#   WEIGHING_BRIDGE_TOKEN_SECRET       (raw service token, useful during rotation)
+# Never pass either secret value as a shell argument or deployment env var.
 
 CLOUD_SQL_CONNECTION="${PROJECT_ID}:${REGION}:${CLOUD_SQL_INSTANCE}"
 
@@ -60,6 +65,7 @@ gcloud services enable \
   run.googleapis.com \
   artifactregistry.googleapis.com \
   sqladmin.googleapis.com \
+  secretmanager.googleapis.com \
   --project="${PROJECT_ID}"
 
 echo ""
@@ -79,7 +85,8 @@ echo ""
 echo "=== 4/6  Locating Cloud SQL password from Secret Manager ==="
 DB_SECRET="${DB_SECRET:-kalika-db-password}"
 if gcloud secrets describe "$DB_SECRET" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  DB_PASS_VERSION="$(gcloud secrets versions access latest --secret="$DB_SECRET" --project="${PROJECT_ID}")"
+  # Do NOT read the value here. Cloud Run receives it via --set-secrets below.
+  echo "✓ Database password secret '${DB_SECRET}' found."
 else
   echo "✗ Secret '${DB_SECRET}' not found. Create it first:"
   echo "    echo -n '<your-db-password>' | gcloud secrets create ${DB_SECRET} --replication-policy=automatic --data-file=- --project=${PROJECT_ID}"
@@ -88,17 +95,21 @@ fi
 
 echo ""
 echo "=== 4b/6  Locating JWT secret ==="
-JWT_SECRET="${JWT_SECRET:-}"
 JWT_SECRET_NAME="${JWT_SECRET_SECRET:-kalika-jwt-secret}"
-if [[ -z "$JWT_SECRET" ]] && gcloud secrets describe "$JWT_SECRET_NAME" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  JWT_SECRET="$(gcloud secrets versions access latest --secret="$JWT_SECRET_NAME" --project="${PROJECT_ID}")"
+if [[ -n "${JWT_SECRET:-}" ]]; then
+  echo "  Ignoring JWT_SECRET shell variable; JWT must come from Secret Manager."
 fi
-if [[ -z "$JWT_SECRET" ]]; then
-  echo "✗ JWT_SECRET not set. Create a secret first, then re-run:"
-  echo "    echo -n '$(openssl rand -hex 32)' | gcloud secrets create ${JWT_SECRET_NAME} --replication-policy=automatic --data-file=- --project=${PROJECT_ID}"
-  echo "  You can also export JWT_SECRET=<value> and re-run."
+if ! gcloud secrets describe "$JWT_SECRET_NAME" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  echo "✗ Secret '${JWT_SECRET_NAME}' not found. Create it first:"
+  echo "    openssl rand -hex 32 | tr -d '\n' | gcloud secrets create ${JWT_SECRET_NAME} --replication-policy=automatic --data-file=- --project=${PROJECT_ID}"
   exit 1
 fi
+JWT_SECRET_VALUE="$(gcloud secrets versions access latest --secret="$JWT_SECRET_NAME" --project="${PROJECT_ID}")"
+if [[ -z "$JWT_SECRET_VALUE" ]]; then
+  echo "✗ Secret '${JWT_SECRET_NAME}' is empty."
+  exit 1
+fi
+unset JWT_SECRET_VALUE
 
 echo ""
 echo "=== 4c/6  Locating Mail password from Secret Manager (optional) ==="
@@ -107,7 +118,7 @@ MAIL_ENABLED="False"
 MAIL_SECRET_ARG=""
 if gcloud secrets describe "$MAIL_SECRET" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   MAIL_ENABLED="True"
-  MAIL_SECRET_ARG=",MAIL_PASSWORD=$MAIL_SECRET:latest"
+  MAIL_SECRET_ARG="MAIL_PASSWORD=$MAIL_SECRET:latest"
   echo "✓ Mail secret found; email will be enabled."
 else
   echo "  Mail secret not found; email disabled. Create it to enable:"
@@ -115,7 +126,58 @@ else
 fi
 
 echo ""
+echo "=== 4d/6  Locating standalone Bridge credential secrets ==="
+BRIDGE_DIGEST_SECRET="${WEIGHING_BRIDGE_TOKEN_SHA256_SECRET:-kalika-weighing-bridge-token-sha256}"
+BRIDGE_TOKEN_SECRET="${WEIGHING_BRIDGE_TOKEN_SECRET:-kalika-weighing-bridge-token}"
+BRIDGE_DIGEST_FOUND="false"
+BRIDGE_TOKEN_FOUND="false"
+
+if gcloud secrets describe "$BRIDGE_DIGEST_SECRET" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  BRIDGE_DIGEST_VALUE="$(gcloud secrets versions access latest --secret="$BRIDGE_DIGEST_SECRET" --project="${PROJECT_ID}")"
+  if [[ ! "$BRIDGE_DIGEST_VALUE" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "✗ Secret '${BRIDGE_DIGEST_SECRET}' must contain exactly 64 hex characters."
+    exit 1
+  fi
+  BRIDGE_DIGEST_FOUND="true"
+  unset BRIDGE_DIGEST_VALUE
+elif [[ -n "${WEIGHING_BRIDGE_TOKEN_SHA256_SECRET:-}" ]]; then
+  echo "✗ Configured digest secret '${BRIDGE_DIGEST_SECRET}' not found."
+  exit 1
+fi
+
+if gcloud secrets describe "$BRIDGE_TOKEN_SECRET" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  BRIDGE_TOKEN_VALUE="$(gcloud secrets versions access latest --secret="$BRIDGE_TOKEN_SECRET" --project="${PROJECT_ID}")"
+  if [[ -z "$BRIDGE_TOKEN_VALUE" ]]; then
+    echo "✗ Secret '${BRIDGE_TOKEN_SECRET}' is empty."
+    exit 1
+  fi
+  BRIDGE_TOKEN_FOUND="true"
+  unset BRIDGE_TOKEN_VALUE
+elif [[ -n "${WEIGHING_BRIDGE_TOKEN_SECRET:-}" ]]; then
+  echo "✗ Configured token secret '${BRIDGE_TOKEN_SECRET}' not found."
+  exit 1
+fi
+
+if [[ "$BRIDGE_DIGEST_FOUND" != "true" && "$BRIDGE_TOKEN_FOUND" != "true" ]]; then
+  echo "✗ No Bridge credential secret found. Create one (prefer the digest), then re-run:"
+  echo "    printf '%s' '<bridge-token>' | sha256sum | cut -d' ' -f1 | tr -d '\n' | gcloud secrets create ${BRIDGE_DIGEST_SECRET} --replication-policy=automatic --data-file=- --project=${PROJECT_ID}"
+  echo "  Or store the raw token in secret '${BRIDGE_TOKEN_SECRET}'. Do not use a personal ERP password."
+  exit 1
+fi
+
+echo ""
 echo "=== 5/6  Deploying Cloud Run service + connecting to Cloud SQL ==="
+SECRET_ARGS="CLOUD_SQL_DB_PASS=$DB_SECRET:latest,JWT_SECRET=$JWT_SECRET_NAME:latest"
+if [[ -n "$MAIL_SECRET_ARG" ]]; then
+  SECRET_ARGS="${SECRET_ARGS},${MAIL_SECRET_ARG}"
+fi
+if [[ "$BRIDGE_DIGEST_FOUND" == "true" ]]; then
+  SECRET_ARGS="${SECRET_ARGS},WEIGHING_BRIDGE_TOKEN_SHA256=$BRIDGE_DIGEST_SECRET:latest"
+fi
+if [[ "$BRIDGE_TOKEN_FOUND" == "true" ]]; then
+  SECRET_ARGS="${SECRET_ARGS},WEIGHING_BRIDGE_TOKEN=$BRIDGE_TOKEN_SECRET:latest"
+fi
+
 gcloud run deploy "$SERVICE" \
   --image="${IMAGE}" \
   --project="${PROJECT_ID}" \
@@ -133,7 +195,6 @@ gcloud run deploy "$SERVICE" \
 CLOUD_SQL_DB_NAME=${CLOUD_SQL_DB_NAME},\
 CLOUD_SQL_DB_USER=${CLOUD_SQL_DB_USER},\
 CLOUD_SQL_CONNECTION_NAME=${CLOUD_SQL_CONNECTION},\
-JWT_SECRET=${JWT_SECRET},\
 DB_SECRET=${DB_SECRET},\
 REPORT_DIR=/app/reports,\
 GCS_BUCKET=kalisoftai-datahub,\
@@ -141,7 +202,7 @@ GCS_EXCEL_FILE=Kalika_inventory/Daily Report Aug-26.xlsx,\
 MAIL_ENABLED=${MAIL_ENABLED},\
 MAIL_USERNAME=${MAIL_USERNAME:-kalikaenterprises@gmail.com},\
 MAIL_FROM=${MAIL_FROM:-kalikaenterprises@gmail.com}" \
-  --set-secrets="CLOUD_SQL_DB_PASS=$DB_SECRET:latest${MAIL_SECRET_ARG}"
+  --set-secrets="$SECRET_ARGS"
 
 # Give Cloud Run's default compute service account SQL Client + storage read roles
 RUNNER_SA="$(gcloud run services describe "$SERVICE" --region="${REGION}" --project="${PROJECT_ID}" --format='value(spec.template.spec.serviceAccountName)')"

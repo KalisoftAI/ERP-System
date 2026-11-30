@@ -1271,16 +1271,29 @@ class StandardSize(Base):
 # Production Records (box-wise) + Weighing Machine integration (additive)
 # ---------------------------------------------------------------------------
 class TareWeightSetting(Base):
-    """Configured Less/Tare weight per Size (e.g. "400mm" -> 5 kg).
+    """Configured Less/Tare weight per Film Size + Core Size.
+
+    ``size`` is the FILM size printed on the packing slip (e.g. "500" = 500 mm).
+    ``core_size_mm`` is derived separately from the product suffix (S=6, M=8,
+    L=10, XL=12). Both are needed: 500 mm film with a 6 mm core and 500 mm film
+    with a 10 mm core have DIFFERENT tare weights. NULL core means a legacy
+    setting created before core sizes existed — it is only used when a
+    transaction carries no core size; it is NEVER a fallback for a missing
+    core-specific setting.
 
     The applied tare is copied onto each ProductionRecord at capture time, so
     editing a setting later NEVER changes historical Net Weight calculations.
     """
 
     __tablename__ = "tare_weight_settings"
+    __table_args__ = (
+        UniqueConstraint("size", "core_size_mm",
+                         name="uq_tare_weight_settings_size_core"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    size: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    size: Mapped[str] = mapped_column(String(60), index=True)
+    core_size_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     tare_weight: Mapped[float] = mapped_column(Float, default=0)
     uom: Mapped[str] = mapped_column(String(20), default="kg")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
@@ -1346,6 +1359,14 @@ class WeighingTransaction(Base):
     production_record_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Exact weighing instant (UTC naive) and provenance. Set once at receive;
+    # retries, recovery and ERP sync only read these columns.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
+    production_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    gross_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class ProductionRecord(Base):
@@ -1366,9 +1387,17 @@ class ProductionRecord(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     product_name: Mapped[str] = mapped_column(String(500), default="")
     size: Mapped[str] = mapped_column(String(60), default="", index=True)
+    # Core size used for the tare lookup at capture time (S=6, M=8, L=10,
+    # XL=12 mm). Stored so Retry Sync reuses the SAME key and can never pick up
+    # a different core's tare. NULL = legacy/manual record without core info.
+    core_size_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     grade: Mapped[str] = mapped_column(String(60), default="")
     micron: Mapped[str] = mapped_column(String(30), default="")
     production_date: Mapped[date] = mapped_column(Date, index=True, default=date.today)
+    # Mirrors the anchored weighing instant from WeighingTransaction. Stored on
+    # the permanent record so Gross/Tare/Net always carry the same time.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
     gross_weight: Mapped[float] = mapped_column(Float, default=0)
     # Applied tare snapshot (NULL = not configured yet — record kept, clearly flagged)
     tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)

@@ -6,40 +6,77 @@ static paths below (/records, /settings/…, /machine/…) win over the existing
 `/production/{order_id}` int-parameter routes.
 
 Business rules implemented here:
-  * Net Weight = Gross Weight - Tare Weight (tare resolved per Size at capture
-    time and stored on the record — historical records never change).
+  * Net Weight = Gross Weight - Tare Weight (tare resolved per Film Size +
+    Core Size at capture time and stored on the record — historical records
+    never change).
   * Inventory receives NET weight only, exactly once per box, traceable via
     inventory_movement_id <-> stock_movements (ref_type='production_record').
   * Duplicate transactions never create duplicate records or duplicate stock.
   * No customer / sales-order fields anywhere in this workflow.
 """
 import csv
+import hashlib
+import hmac
 import io
 import json
-from datetime import date, datetime
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..auth import CurrentUser, AllStaff, ManagerOrAdmin
+from ..config import settings
 from ..crud import get_or_404, write_audit
 from ..database import get_db
 from ..models import (
-    ProductionRecord, TareWeightSetting, WeighingTransaction,
+    MachineConnection, ProductionRecord, TareWeightSetting, WeighingTransaction,
 )
 from ..schemas import MachineConfigIn, TareWeightSettingIn, TareWeightSettingUpdate, WeighingTransactionIn
 from ..services import machine_integration as mi
 from ..services import weighing_service as ws
+from ..services import weighing_tcp
 
 router = APIRouter(prefix="/production", tags=["production-records"])
+
+IST = timezone(timedelta(hours=5, minutes=30))   # Asia/Kolkata has no DST
 
 
 # ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
+def _iso_utc(value: datetime | None) -> str | None:
+    """Stable UTC wire format (Z suffix) — never a local/server clock string."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _weighing_fields(value: datetime | None, source: str = "") -> dict:
+    """Date/time are derived for display in IST; storage stays UTC."""
+    if value is None:
+        return {
+            "weighed_at": None,
+            "weighing_date": None,
+            "weighing_time": None,
+            "weighed_at_source": (source or "").upper() or None,
+        }
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    local = value.astimezone(IST)
+    return {
+        "weighed_at": _iso_utc(value),
+        "weighing_date": local.date().isoformat(),
+        "weighing_time": local.strftime("%H:%M:%S"),
+        "weighed_at_source": (source or "").upper() or None,
+    }
+
+
 def _serialize_record(r: ProductionRecord) -> dict:
     p = r.product
     txn = r.transaction
@@ -51,8 +88,10 @@ def _serialize_record(r: ProductionRecord) -> dict:
         "product": {"id": p.id, "model": p.model, "item_code": p.item_code,
                     "uom": p.uom} if p else None,
         "product_name": r.product_name or (p.model if p else ""),
-        "size": r.size, "grade": r.grade, "micron": r.micron,
+        "size": r.size, "core_size_mm": r.core_size_mm,
+        "grade": r.grade, "micron": r.micron,
         "production_date": r.production_date,
+        **_weighing_fields(r.weighed_at, r.weighed_at_source or ""),
         "gross_weight": r.gross_weight,
         "tare_weight": r.tare_weight,
         "net_weight": r.net_weight,
@@ -77,6 +116,11 @@ def _serialize_txn(t: WeighingTransaction) -> dict:
         "source": t.source,
         "barcode": t.barcode,
         "box_number": t.box_number,
+        "production_date": t.production_date,
+        **_weighing_fields(t.weighed_at, t.weighed_at_source or ""),
+        "gross_weight": t.gross_weight,
+        "tare_weight": t.tare_weight,
+        "net_weight": t.net_weight,
         "status": t.status,
         "error_message": t.error_message or "",
         "duplicate_count": t.duplicate_count,
@@ -88,7 +132,8 @@ def _serialize_txn(t: WeighingTransaction) -> dict:
 
 def _serialize_setting(s: TareWeightSetting) -> dict:
     return {
-        "id": s.id, "size": s.size, "tare_weight": s.tare_weight, "uom": s.uom,
+        "id": s.id, "size": s.size, "core_size_mm": s.core_size_mm,
+        "tare_weight": s.tare_weight, "uom": s.uom,
         "is_active": s.is_active, "notes": s.notes or "",
         "created_by": s.created_by or "", "updated_by": s.updated_by or "",
         "created_at": s.created_at, "updated_at": s.updated_at,
@@ -130,18 +175,27 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
 # ===========================================================================
 @router.get("/settings/tare-weights", response_model=dict)
 def list_tare_settings(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
-    rows = db.scalars(select(TareWeightSetting).order_by(TareWeightSetting.size)).all()
+    rows = db.scalars(
+        select(TareWeightSetting).order_by(
+            TareWeightSetting.size, TareWeightSetting.core_size_mm)
+    ).all()
     return {"items": [_serialize_setting(s) for s in rows], "total": len(rows)}
 
 
 @router.post("/settings/tare-weights", response_model=dict, status_code=status.HTTP_201_CREATED)
 def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depends(get_db)],
                         user: ManagerOrAdmin):
-    if ws.tare_setting_exists(db, body.size):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail=f"A tare weight for size '{body.size}' already exists")
+    core = ws.normalize_core_size(body.core_size_mm)
+    if ws.tare_setting_exists(db, body.size, core):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(f"A tare weight for size '{body.size}' / core {core:g} mm already exists"
+                    if core is not None else
+                    f"A tare weight for size '{body.size}' (no core) already exists"),
+        )
     s = TareWeightSetting(
         size=" ".join(body.size.split()).strip(),
+        core_size_mm=core,
         tare_weight=body.tare_weight, uom=body.uom or "kg",
         notes=body.notes or "", created_by=user.full_name or user.username,
         updated_by=user.full_name or user.username,
@@ -150,7 +204,8 @@ def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depend
     db.commit()
     db.refresh(s)
     write_audit(db, user, "CREATE", "tare_weight_settings", s.id,
-                f"Tare weight {s.tare_weight:g} {s.uom} for size {s.size}")
+                f"Tare weight {s.tare_weight:g} {s.uom} for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""))
     return _serialize_setting(s)
 
 
@@ -161,9 +216,18 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
     was applied at capture time — only future records use the new value."""
     s = get_or_404(db, TareWeightSetting, setting_id)
     data = body.model_dump(exclude_unset=True)
-    if data.get("size") and ws.tare_setting_exists(db, data["size"], exclude_id=s.id):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail=f"A tare weight for size '{data['size']}' already exists")
+    effective_size = data.get("size") or s.size
+    effective_core = (
+        ws.normalize_core_size(data["core_size_mm"])
+        if data.get("core_size_mm") is not None else ws.normalize_core_size(s.core_size_mm)
+    )
+    if ws.tare_setting_exists(db, effective_size, effective_core, exclude_id=s.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(f"A tare weight for size '{effective_size}' / core {effective_core:g} mm "
+                    "already exists" if effective_core is not None else
+                    f"A tare weight for size '{effective_size}' (no core) already exists"),
+        )
     for key, value in data.items():
         if value is not None and hasattr(s, key):
             setattr(s, key, " ".join(value.split()).strip() if key == "size" else value)
@@ -171,7 +235,9 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
     db.commit()
     db.refresh(s)
     write_audit(db, user, "UPDATE", "tare_weight_settings", s.id,
-                f"Updated tare weight for size {s.size}", changes=data)
+                f"Updated tare weight for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""),
+                changes=data)
     return _serialize_setting(s)
 
 
@@ -184,7 +250,8 @@ def delete_tare_setting(setting_id: int, db: Annotated[Session, Depends(get_db)]
     db.delete(s)
     db.commit()
     write_audit(db, user, "DELETE", "tare_weight_settings", setting_id,
-                f"Deleted tare weight setting for size {s.size}")
+                f"Deleted tare weight setting for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -227,12 +294,13 @@ def machine_status(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
         },
         "last_transaction": _serialize_txn(last_txn) if last_txn else None,
         "last_record": _serialize_record(last_record) if last_record else None,
+        "receiver": weighing_tcp.weighing_tcp_receiver.status(),
         "integration_note": (
-            "Preparation only — no live machine communication. Real transport "
-            "(RS232 / USB Serial / TCP-IP / vendor API) is enabled after the "
-            "machine technician provides the machine model, protocol, port "
-            "details and sample data format. SIMULATION mode demonstrates the "
-            "receiving workflow without a real machine."
+            "TCP receiver listens for the Galaxy BS44 print stream forwarded by "
+            "the USR-TCP232-302. It is opt-in: WEIGHING_TCP_ENABLED=true plus a "
+            "saved TCP_IP connection (or an explicit manager Start action). "
+            "RS232 / USB Serial / vendor API remain preparation-only placeholders; "
+            "SIMULATION demonstrates the workflow without a real machine."
         ),
     }
 
@@ -251,6 +319,39 @@ def save_machine_config(body: MachineConfigIn, db: Annotated[Session, Depends(ge
     write_audit(db, user, "UPDATE", "machine_connections", conn.id,
                 f"Saved machine connection config ({conn.connection_type})")
     return mi.serialize_connection(conn)
+
+
+@router.post("/machine/receiver/start", response_model=dict)
+def start_tcp_receiver(db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin):
+    """Open the weighing TCP listener (manager/admin only).
+
+    Requires a saved TCP_IP connection config. This is an explicit runtime
+    action — no DB row is changed by opening the socket.
+    """
+    conn = db.scalar(select(MachineConnection).order_by(MachineConnection.id).limit(1))
+    if conn is None or conn.connection_type != "TCP_IP":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Save the machine connection as TCP_IP before starting the receiver",
+        )
+    try:
+        result = weighing_tcp.weighing_tcp_receiver.start()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    write_audit(db, user, "UPDATE", "machine_connections", conn.id,
+                f"Started weighing TCP receiver on {result['host']}:{result['port']}")
+    return result
+
+
+@router.post("/machine/receiver/stop", response_model=dict)
+def stop_tcp_receiver(db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin):
+    """Close the weighing TCP listener (manager/admin only)."""
+    result = weighing_tcp.weighing_tcp_receiver.stop()
+    conn = db.scalar(select(MachineConnection).order_by(MachineConnection.id).limit(1))
+    if conn is not None:
+        write_audit(db, user, "UPDATE", "machine_connections", conn.id,
+                    "Stopped weighing TCP receiver")
+    return result
 
 
 @router.post("/machine/transactions", response_model=dict)
@@ -280,6 +381,96 @@ def receive_machine_transaction(body: WeighingTransactionIn,
         return JSONResponse(status_code=status.HTTP_201_CREATED,
                             content=json.loads(json.dumps(out, default=str)))
     return out
+
+
+def _bridge_secrets() -> tuple[str, str]:
+    """Return configured raw token and/or digest, validating the digest."""
+    token = (settings.WEIGHING_BRIDGE_TOKEN or "").strip()
+    digest = (settings.WEIGHING_BRIDGE_TOKEN_SHA256 or "").strip().lower()
+    if not token and not digest:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "Bridge service credential is not configured")
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        # Never treat a malformed secret as a rejected client token: it would
+        # lock out the Bridge and hide a deployment/configuration mistake.
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "Bridge token digest is invalid")
+    return token, digest
+
+
+def _validate_bridge_token(authorization: str | None) -> None:
+    """Authenticate the standalone Python Bridge with a service credential.
+
+    ``WEIGHING_BRIDGE_TOKEN`` and ``WEIGHING_BRIDGE_TOKEN_SHA256`` may both be
+    configured during rotation; either one is accepted. Digest comparison is
+    preferred, while a rotated raw token is not silently ignored.
+    """
+    token, digest = _bridge_secrets()
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Bridge token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    supplied = authorization[7:].strip()
+    try:
+        supplied_bytes = supplied.encode("utf-8", "surrogatepass")
+    except UnicodeError:
+        supplied_bytes = b""
+
+    valid = False
+    if token:
+        try:
+            valid = hmac.compare_digest(
+                supplied_bytes, token.encode("utf-8", "surrogatepass")
+            )
+        except (TypeError, UnicodeError):
+            valid = False
+    if not valid and digest:
+        supplied_digest = hashlib.sha256(supplied_bytes).hexdigest().encode("ascii")
+        valid = hmac.compare_digest(supplied_digest, digest.encode("ascii"))
+    if not valid:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Invalid bridge token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _bridge_result_response(result: dict) -> dict | JSONResponse:
+    out = {
+        "status": result["status"],
+        "duplicate": result["duplicate"],
+        "error": result["error"],
+        "transaction": _serialize_txn(result["transaction"]),
+        "record": _serialize_record(result["record"]) if result["record"] else None,
+    }
+    if result["ok"]:
+        return JSONResponse(status_code=status.HTTP_201_CREATED,
+                            content=json.loads(json.dumps(out, default=str)))
+    return out
+
+
+@router.post("/machine/bridge/transactions", response_model=dict)
+def receive_bridge_transaction(
+    body: WeighingTransactionIn,
+    db: Annotated[Session, Depends(get_db)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_bridge_id: Annotated[str | None, Header(alias="X-Bridge-Id")] = None,
+):
+    """Authenticated ingestion endpoint for the standalone Windows Bridge.
+
+    It deliberately calls the same authoritative business service as the
+    existing machine/manual paths. The Bridge never calculates tare or posts
+    inventory itself.
+    """
+    _validate_bridge_token(authorization)
+    bridge_id = (x_bridge_id or "bridge").strip()[:80] or "bridge"
+    conn = mi.get_or_create_connection(db)
+    result = ws.ingest_weighing_transaction(
+        db, body, source=ws.SOURCE_MACHINE, user_name=f"bridge:{bridge_id}"
+    )
+    mi.mark_seen(db, conn)
+    return _bridge_result_response(result)
 
 
 @router.get("/machine/transactions", response_model=dict)
@@ -495,15 +686,21 @@ def records_csv(
     rows = db.scalars(
         stmt.order_by(ProductionRecord.production_date.desc(), ProductionRecord.id.desc())
     ).all()
-    headers = ["Production Date", "Box No", "Barcode", "Product", "Item Code",
+    headers = ["Production Date", "Weighed At (UTC)", "Weighing Date (IST)",
+               "Weighing Time (IST)", "Weighing Source", "Box No", "Barcode", "Product", "Item Code",
                "Size", "Grade", "Micron", "Gross Weight", "Tare Weight",
                "Net Weight", "Record Status", "Inventory Sync", "Remark", "Created At"]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(headers)
     for r in rows:
+        display = _weighing_fields(r.weighed_at, r.weighed_at_source or "")
         writer.writerow([
-            r.production_date, r.box_number, r.barcode or "",
+            r.production_date,
+            display["weighed_at"] or "",
+            display["weighing_date"] or "", display["weighing_time"] or "",
+            display["weighed_at_source"] or "",
+            r.box_number, r.barcode or "",
             r.product_name or (r.product.model if r.product else ""),
             r.product.item_code if r.product else "",
             r.size, r.grade, r.micron,

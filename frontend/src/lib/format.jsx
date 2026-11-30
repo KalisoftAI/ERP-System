@@ -46,6 +46,32 @@ export function fmtNum(v) {
   return n.toLocaleString(undefined, { maximumFractionDigits: 2 })
 }
 
+// Weighing instants are stored in UTC and ALWAYS displayed in Asia/Kolkata.
+const IST_DATE = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+const IST_TIME = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  hourCycle: 'h23',
+})
+
+export function formatIstParts(value) {
+  if (!value) return { date: '—', time: '—' }
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return { date: '—', time: '—' }
+  const day = Object.fromEntries(IST_DATE.formatToParts(d)
+    .filter((p) => p.type !== 'literal').map((p) => [p.type, p.value]))
+  const clock = Object.fromEntries(IST_TIME.formatToParts(d)
+    .filter((p) => p.type !== 'literal').map((p) => [p.type, p.value]))
+  return {
+    date: `${day.year}-${day.month}-${day.day}`,
+    time: `${clock.hour}:${clock.minute}:${clock.second}`,
+  }
+}
+
+export const fmtWeighDate = (value) => formatIstParts(value).date
+export const fmtWeighTime = (value) => formatIstParts(value).time
+
 export function fmtPct(v) {
   const n = Number(v)
   if (Number.isNaN(n)) return '—'

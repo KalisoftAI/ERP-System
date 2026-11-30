@@ -553,6 +553,38 @@ def on_startup():
             log.info("Purchase shortage sync on startup: %s", r)
     except Exception as exc:
         log.error("startup shortage sync failed (recoverable): %s", exc)
+    # Galaxy BS44 TCP receiver. Opt-in: it opens ONLY when the environment flag
+    # is enabled AND the saved Machine Integration connection type is TCP_IP.
+    # A manager can also start it explicitly from the Machine Integration API.
+    try:
+        from .database import SessionLocal
+        from .services import weighing_tcp
+        with SessionLocal() as s:
+            machine_conn = s.scalar(
+                select(models.MachineConnection)
+                .order_by(models.MachineConnection.id).limit(1)
+            )
+        if settings.WEIGHING_TCP_ENABLED and machine_conn is not None \
+                and machine_conn.connection_type == "TCP_IP":
+            state = weighing_tcp.weighing_tcp_receiver.start()
+            log.info("Weighing TCP receiver started: %s:%s", state["host"], state["port"])
+        else:
+            log.info(
+                "Weighing TCP receiver not started (enabled=%s, connection_type=%s)",
+                settings.WEIGHING_TCP_ENABLED,
+                machine_conn.connection_type if machine_conn else "NONE",
+            )
+    except Exception as exc:
+        log.error("weighing TCP receiver startup failed (recoverable): %s", exc)
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    try:
+        from .services import weighing_tcp
+        weighing_tcp.weighing_tcp_receiver.stop()
+    except Exception as exc:
+        log.error("weighing TCP receiver shutdown failed (recoverable): %s", exc)
 
 
 @app.get("/", include_in_schema=False)

@@ -54,6 +54,25 @@ class Settings(BaseSettings):
     MAIL_FROM: str = "kalikaenterprises@gmail.com"
     MAIL_FROM_NAME: str = "Kalika Enterprises"
 
+    # ---- Weighing machine TCP receiver (Galaxy BS44 -> USR-TCP232-302) ----
+    # Opt-in: no listener is opened unless explicitly enabled AND the saved
+    # Machine Integration config is TCP_IP. This keeps the UI truthful
+    # ("Awaiting Configuration") until the technician actually configures it.
+    WEIGHING_TCP_ENABLED: bool = False
+    WEIGHING_TCP_HOST: str = "0.0.0.0"          # converter connects TO this ERP host
+    WEIGHING_TCP_PORT: int = 8234
+    WEIGHING_TCP_ENCODING: str = "cp1252"       # TSPL CODEPAGE 1252 in the sample
+    WEIGHING_TCP_MAX_FRAME_BYTES: int = 65536
+    WEIGHING_TCP_IDLE_TIMEOUT_SECONDS: float = 300.0
+    WEIGHING_TCP_RAW_LOG_PATH: str = ""          # empty = no raw frame file
+    WEIGHING_TCP_LOG_HEX_BYTES: int = 4096      # per-line hex cap in the raw log
+
+    # ---- Standalone Python Bridge service credential ----
+    # Set WEIGHING_BRIDGE_TOKEN (or its SHA-256 digest) from Secret Manager.
+    # Never commit either value to source control.
+    WEIGHING_BRIDGE_TOKEN: str = ""
+    WEIGHING_BRIDGE_TOKEN_SHA256: str = ""
+
     @property
     def database_url(self) -> str:
         """Resolve DATABASE_URL with Cloud SQL socket support."""

@@ -25,7 +25,7 @@ workflow end-to-end; it never claims a real machine is connected.
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -202,6 +202,9 @@ def build_simulation_payload(overrides: dict[str, Any] | None = None) -> dict[st
     Micron / Date / Gross Weight / Barcode / Remark) and are always labelled
     as simulation data.
     """
+    # Aware UTC: the schema normalizes naive input as IST, so simulation must
+    # not let its own generation time be shifted by five and a half hours.
+    generated_at = datetime.now(timezone.utc)
     payload: dict[str, Any] = {
         "product": "TEST",
         "size": "400mm",
@@ -209,7 +212,9 @@ def build_simulation_payload(overrides: dict[str, Any] | None = None) -> dict[st
         "micron": "4500",
         "production_date": date.today().isoformat(),
         "box_number": "1",
-        "barcode": f"SIM-{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}",
+        "weighed_at": generated_at,
+        "weighed_at_source": "SIMULATION",
+        "barcode": f"SIM-{generated_at.strftime('%Y%m%d%H%M%S%f')}",
         # The reference slip prints 1.000 kg (a machine test print); the demo
         # uses a realistic box gross so Net = Gross - Tare stays positive.
         "gross_weight": 26.5,
