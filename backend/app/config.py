@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     WEIGHING_TCP_RAW_LOG_PATH: str = ""          # empty = no raw frame file
     WEIGHING_TCP_LOG_HEX_BYTES: int = 4096      # per-line hex cap in the raw log
 
+    # ---- Standalone Python Bridge service credential ----
+    # Set WEIGHING_BRIDGE_TOKEN (or its SHA-256 digest) from Secret Manager.
+    # Never commit either value to source control.
+    WEIGHING_BRIDGE_TOKEN: str = ""
+    WEIGHING_BRIDGE_TOKEN_SHA256: str = ""
+
     @property
     def database_url(self) -> str:
         """Resolve DATABASE_URL with Cloud SQL socket support."""

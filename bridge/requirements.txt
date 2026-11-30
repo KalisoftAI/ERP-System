@@ -1,0 +1,3 @@
+# Core Bridge runtime is Python 3.11+ standard library only.
+# pywin32 is needed only to install/run the Windows Service.
+pywin32>=306; sys_platform == "win32"

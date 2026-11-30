@@ -11,11 +11,14 @@ import {
 import api, { downloadFile } from '../lib/api'
 import { Card, Modal, Loading, Empty, Badge, StatCard, SearchSelect } from './ui'
 import Table from './Table'
-import { fmtNum } from '../lib/format'
+import { fmtNum, fmtWeighDate, fmtWeighTime } from '../lib/format'
 import { useAuth } from '../context/AuthContext'
 
 const today = () => new Date().toISOString().slice(0, 10)
 const fmtWt = (v) => (v == null ? '—' : `${fmtNum(v)} kg`)
+// Backend already derives these in IST; helpers are a safe fallback for older rows.
+const weighDate = (r) => r.weighing_date || fmtWeighDate(r.weighed_at)
+const weighTime = (r) => r.weighing_time || fmtWeighTime(r.weighed_at)
 
 const SYNC_CLASS = {
   SYNCED: 'bg-green-100 text-green-700',
@@ -163,6 +166,8 @@ export function ProductionRecordsTab({ products }) {
 
   const cols = [
     { key: 'production_date', label: 'Date', render: (r) => r.production_date || '—' },
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="tabular-nums">{weighTime(r)}</span> },
     { key: 'box_number', label: 'Box No', render: (r) => <span className="font-semibold tabular-nums">{r.box_number}</span> },
     { key: 'barcode', label: 'Barcode', render: (r) => <span className="font-mono text-xs">{r.barcode || '—'}</span> },
     { key: 'product_name', label: 'Product', render: (r) => <span className="font-medium">{r.product?.model || r.product_name || '—'}</span> },
@@ -323,6 +328,7 @@ export function ProductionSummaryTab({ products }) {
   const [totals, setTotals] = useState(null)
   const [daily, setDaily] = useState([])
   const [dailyTotals, setDailyTotals] = useState(null)
+  const [txns, setTxns] = useState([])
   const [loading, setLoading] = useState(true)
   const [productId, setProductId] = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -339,12 +345,16 @@ export function ProductionSummaryTab({ products }) {
     return Promise.all([
       api.get('/production/records/size-summary', { params }),
       api.get('/production/records/daily-summary', { params }),
+      api.get('/production/machine/transactions', { params: { page_size: 100 } }),
     ])
-      .then(([s, d]) => {
+      .then(([s, d, t]) => {
         setItems(s.data.items || []); setTotals(s.data.totals || null)
         setDaily(d.data.items || []); setDailyTotals(d.data.totals || null)
+        setTxns(t.data.items || [])
       })
-      .catch(() => { setItems([]); setTotals(null); setDaily([]); setDailyTotals(null) })
+      .catch(() => {
+        setItems([]); setTotals(null); setDaily([]); setDailyTotals(null); setTxns([])
+      })
       .finally(() => setLoading(false))
   }
   useEffect(() => { load() }, [productId, dateFrom, dateTo])
@@ -362,6 +372,19 @@ export function ProductionSummaryTab({ products }) {
     { key: 'total_gross_weight', label: 'Gross Weight', render: (r) => <span className="tabular-nums">{fmtWt(r.total_gross_weight)}</span> },
     { key: 'total_tare_weight', label: 'Tare Weight', render: (r) => <span className="tabular-nums">{fmtWt(r.total_tare_weight)}</span> },
     { key: 'total_net_weight', label: 'Net Weight', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtWt(r.total_net_weight)}</span> },
+  ]
+
+  // Per-transaction activity: includes records still PENDING and failures that
+  // never produced a record. Gross/Tare/Net are ERP snapshots, not estimates.
+  const weighingTxnCols = [
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="tabular-nums">{weighTime(r)}</span> },
+    { key: 'box_number', label: 'Box', render: (r) => <span className="font-medium">{r.box_number || '—'}</span> },
+    { key: 'gross_weight', label: 'Gross', render: (r) => <span className="tabular-nums">{fmtWt(r.gross_weight)}</span> },
+    { key: 'tare_weight', label: 'Tare', render: (r) => <span className="tabular-nums">{fmtWt(r.tare_weight)}</span> },
+    { key: 'net_weight', label: 'Net', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtWt(r.net_weight)}</span> },
+    { key: 'status', label: 'Status', render: (r) => <Badge className={TXN_CLASS[r.status] || 'bg-slate-100 text-slate-600'} dot>{r.status}</Badge> },
+    { key: 'weighed_at_source', label: 'Time Source', render: (r) => <span className="text-xs text-slate-500">{r.weighed_at_source || '—'}</span> },
   ]
 
   return (
@@ -411,6 +434,12 @@ export function ProductionSummaryTab({ products }) {
               </div>
             </div>
           )}
+      </Card>
+
+      <Card title="Weighing Transactions" subtitle="Per-transaction audit with exact weighing date/time (IST) — includes PENDING and FAILED transactions">
+        {loading ? <Loading /> : txns.length === 0
+          ? <Empty text="No weighing transactions received yet" />
+          : <Table columns={weighingTxnCols} data={txns} keyField="transaction_uid" dense />}
       </Card>
 
       {/* Legacy movement-based monthly report export (data source unchanged —
@@ -646,6 +675,8 @@ export function MachineIntegrationTab() {
   const placeholders = conn?.config_placeholders || []
 
   const txnCols = [
+    { key: 'weighing_date', label: 'Weighing Date (IST)', render: (r) => <span className="text-xs tabular-nums">{weighDate(r)}</span> },
+    { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="text-xs tabular-nums">{weighTime(r)}</span> },
     { key: 'received_at', label: 'Received', render: (r) => <span className="text-xs tabular-nums">{r.received_at ? new Date(r.received_at).toLocaleString() : '—'}</span> },
     { key: 'transaction_uid', label: 'Transaction ID', render: (r) => <span className="font-mono text-xs">{r.transaction_uid}</span> },
     { key: 'source', label: 'Source', render: (r) => <span className="text-xs">{r.source === 'SIMULATION' ? 'Simulation' : r.source === 'MANUAL' ? 'Manual' : 'Machine'}</span> },
@@ -766,7 +797,7 @@ export function MachineIntegrationTab() {
                     <div className="text-xs space-y-0.5">
                       <div><span className="text-slate-500">ID:</span> <span className="font-mono">{status.last_transaction.transaction_uid}</span></div>
                       <div><span className="text-slate-500">Box:</span> {status.last_transaction.box_number || '—'} · <span className="text-slate-500">Status:</span> {status.last_transaction.status}</div>
-                      <div><span className="text-slate-500">At:</span> {new Date(status.last_transaction.received_at).toLocaleString()}</div>
+                      <div><span className="text-slate-500">Weighing Date/Time:</span> {weighDate(status.last_transaction)} {weighTime(status.last_transaction)} IST · <span className="text-slate-500">Received:</span> {new Date(status.last_transaction.received_at).toLocaleString()}</div>
                     </div>
                   </div>
                 )}

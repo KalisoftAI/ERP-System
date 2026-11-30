@@ -1,0 +1,39 @@
+# Kalika Weighing Machine Bridge — office Windows PC example.
+# Copy to C:\ProgramData\Kalika\WeighingBridge\config.toml and edit values.
+# Never commit a file containing a live token.
+
+# production enforces HTTPS, TLS verification and env/dpapi token providers.
+# Use "development" only on an isolated laptop/test network.
+environment = "production"
+
+[server]
+host = "0.0.0.0"
+port = 8234
+encoding = "cp1252"
+max_frame_bytes = 65536
+idle_timeout_seconds = 300
+allowed_client_ips = ["192.168.0.7"]   # USR-TCP232-302 converter IP
+
+[erp]
+base_url = "https://kalika-erp-h7zrl6txua-el.a.run.app"
+api_path = "/production/machine/bridge/transactions"
+token_provider = "env"                  # env | dpapi | text | none
+token_env = "KALIKA_BRIDGE_TOKEN"
+# token_file = "C:\\ProgramData\\Kalika\\WeighingBridge\\token.dpapi.b64"
+bridge_id = "office-pc-bs44"
+timeout_seconds = 20
+verify_tls = true
+
+[queue]
+db_path = "data/queue.sqlite3"
+retry_base_seconds = 5
+retry_max_seconds = 300
+poll_seconds = 1
+max_attempts = 0                        # 0 = retry until acknowledged
+dry_run = false
+retention_days = 30                     # 0 disables age-based cleanup
+retention_max_rows = 10000              # 0 disables count-based cleanup
+
+[logging]
+level = "INFO"
+directory = "logs"

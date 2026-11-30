@@ -25,7 +25,7 @@ Safety rules:
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -62,6 +62,12 @@ SOURCE_MACHINE = "MACHINE_API"
 SOURCE_SIMULATION = "SIMULATION"
 SOURCE_MANUAL = "MANUAL"
 
+# WeighingTransaction.weighed_at_source — provenance of the exact instant.
+WEIGH_SOURCE_MACHINE = "MACHINE_TSPL"
+WEIGH_SOURCE_BRIDGE = "BRIDGE_RECEIVED"
+WEIGH_SOURCE_PAYLOAD = "PAYLOAD"
+WEIGH_SOURCE_ERP = "ERP_RECEIVED"
+
 
 class DuplicateTransactionError(Exception):
     """Same machine transaction / same barcode delivered more than once."""
@@ -90,6 +96,36 @@ def normalize_core_size(core_size_mm: int | str | None) -> int | None:
     if core_size_mm is None or core_size_mm == "":
         return None
     return int(core_size_mm)
+
+
+def resolve_weighing_instant(payload) -> tuple[datetime, str]:
+    """Return the anchored UTC instant and its provenance.
+
+    A supplied timestamp always wins. Only when the sender did not provide one
+    do we fall back to the ERP receive time — explicitly labelled so it can
+    never be mistaken for a machine-generated weighing time. The Bridge always
+    supplies its first-received instant, so this fallback is never a sync time.
+    """
+    moment = getattr(payload, "weighed_at", None)
+    source = str(getattr(payload, "weighed_at_source", "") or "").strip().upper()
+    if moment is not None:
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        return moment, source or WEIGH_SOURCE_PAYLOAD
+    # No timestamp means no provenance: never label the ERP receive time as
+    # machine- or Bridge-generated just because the sender supplied a source.
+    return datetime.utcnow(), WEIGH_SOURCE_ERP
+
+
+def _sync_transaction_weights(db: Session, record: ProductionRecord) -> None:
+    """Keep the inbox snapshot aligned with the authoritative record weights."""
+    if not record.machine_transaction_id:
+        return
+    txn = db.get(WeighingTransaction, record.machine_transaction_id)
+    if txn is None:
+        return
+    txn.tare_weight = record.tare_weight
+    txn.net_weight = record.net_weight
 
 
 def _matches_keys(row: TareWeightSetting, size_key: str,
@@ -335,6 +371,8 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
         grade=payload.grade or "",
         micron=payload.micron or "",
         production_date=payload.production_date,
+        weighed_at=txn.weighed_at,
+        weighed_at_source=txn.weighed_at_source or "",
         gross_weight=float(payload.gross_weight),
         tare_weight=tare,
         tare_weight_setting_id=tare_setting.id if tare_setting else None,
@@ -381,12 +419,17 @@ def ingest_weighing_transaction(db: Session, payload, *, source: str, user_name:
                        if existing_txn.production_record_id else None),
         }
 
+    weighed_at, weighed_at_source = resolve_weighing_instant(payload)
     txn = WeighingTransaction(
         transaction_uid=uid,
         machine_id=payload.machine_id or "",
         source=source,
         barcode=payload.barcode or None,
         box_number=payload.box_number,
+        production_date=payload.production_date,
+        gross_weight=float(payload.gross_weight),
+        weighed_at=weighed_at,
+        weighed_at_source=weighed_at_source,
         raw_payload=json.dumps(payload.model_dump(), default=str),
         status=TXN_RECEIVED,
     )
@@ -449,6 +492,7 @@ def ingest_weighing_transaction(db: Session, payload, *, source: str, user_name:
     txn.status = TXN_PROCESSED
     txn.processed_at = datetime.utcnow()
     txn.production_record_id = record.id
+    _sync_transaction_weights(db, record)
     db.commit()
     return {"ok": True, "status": TXN_PROCESSED, "duplicate": False, "conflict": False,
             "error": "", "transaction": txn, "record": record}
@@ -477,6 +521,7 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
                 f"No tare weight configured for {key_label}. "
                 "Configure it under Tare Weight Settings, then use Retry Sync."
             )
+            _sync_transaction_weights(db, record)
             db.commit()
             return record
         record.tare_weight = float(setting.tare_weight)
@@ -491,13 +536,16 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
                 f"Gross weight {record.gross_weight:g} kg is below the configured tare "
                 f"weight for size '{record.size}'"
             )
+            _sync_transaction_weights(db, record)
             db.commit()
             return record
     try:
         post_record_to_inventory(db, record)
     except Exception:
+        _sync_transaction_weights(db, record)
         db.commit()
         return record
+    _sync_transaction_weights(db, record)
     db.commit()
     return record
 

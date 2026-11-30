@@ -14,7 +14,7 @@ Nothing in this file writes to the ERP database.
 """
 import os
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -60,6 +60,16 @@ SYNTHETIC_FIXTURE_B = (
     "PRINT 1,1\r\n"
     "<xpml></page></xpml><xpml><end/></xpml>"
 ).encode("cp1252")
+
+
+def fixture_with_time_value(value: str) -> bytes:
+    """Synthetic slip with an explicit Time label + matching value TEXT."""
+    text = SYNTHETIC_FIXTURE_B.decode("cp1252")
+    text = text.replace('TEXT 735,109,"0",180,12,12,"Remark:"\r\n',
+                        'TEXT 735,109,"0",180,12,12,"Time:"\r\n', 1)
+    marker = 'BARCODE 693,211,"128M",62,0,180,4,8,"NOT-VISIBLE-ON-STICKER"\r\n'
+    value_line = f'TEXT 599,109,"0",180,12,12,"{value}"\r\n'
+    return text.replace(marker, value_line + marker, 1).encode("cp1252")
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +167,25 @@ def test_transaction_id_is_deterministic_and_independent_of_barcode():
     assert a != make_transaction_id("BS44", raw + b" ")
 
 
+def test_machine_timestamp_capture_and_utc_normalization():
+    # Real captured stickers have only a printed DATE — never invent a time.
+    for raw in (b"".join(FIXTURE_A_CHUNKS), SYNTHETIC_FIXTURE_B):
+        slip = parse_frame(raw)
+        assert slip.weighed_at is None
+        assert slip.to_payload(transaction_id="x")["weighed_at"] is None
+
+    # Labeled clock is interpreted in IST and stored as UTC.
+    slip = parse_frame(fixture_with_time_value("14:05:33"))
+    assert slip.weighed_at == datetime(2026, 11, 23, 8, 35, 33, tzinfo=timezone.utc)
+    payload = slip.to_payload(transaction_id="x")
+    assert payload["weighed_at"] == "2026-11-23T08:35:33+00:00"
+    assert payload["weighed_at_source"] == "MACHINE_TSPL"
+
+    # A full printed timestamp with explicit offset is honoured as-is.
+    slip = parse_frame(fixture_with_time_value("2026-11-23T14:05:33+05:30"))
+    assert slip.weighed_at == datetime(2026, 11, 23, 8, 35, 33, tzinfo=timezone.utc)
+
+
 if __name__ == "__main__":
     test_fixture_a_real_bytes()
     test_chunk_splits_mid_command()
@@ -164,4 +193,5 @@ if __name__ == "__main__":
     test_parser_payload_derives_core_but_keeps_film_size()
     test_incomplete_and_oversize_frames()
     test_transaction_id_is_deterministic_and_independent_of_barcode()
+    test_machine_timestamp_capture_and_utc_normalization()
     print("TSPL parser self-check passed.")

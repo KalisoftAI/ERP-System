@@ -17,50 +17,14 @@ be used by the parser, the gateway and the service without import cycles.
 """
 from __future__ import annotations
 
-import re
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import Product
-
-CORE_SIZE_BY_SUFFIX: dict[str, int] = {"S": 6, "M": 8, "L": 10, "XL": 12}
-
-# Whole-name match: only a real suffix is interpreted. Names such as
-# "Stretch Film 400" (legacy) have no suffix and resolve to no core size.
-_SUFFIX_RE = re.compile(
-    r"^\s*STRETCH\s+FILM\s*-\s*(XL|S|M|L)\s*$", re.I
+from .product_core_size import (  # re-exported for existing ERP callers/tests
+    CORE_SIZE_BY_SUFFIX, base_product_name, derive_core_size_mm,
+    is_stretch_film, normalize_product_name, product_suffix,
 )
-_BASE_RE = re.compile(r"^\s*(STRETCH\s+FILM)\s*$", re.I)
-_BASE_NAME = "STRETCH FILM"
-
-
-def normalize_product_name(name: str | None) -> str:
-    """Case/whitespace-insensitive comparison form of a printed product name."""
-    return " ".join((name or "").upper().split())
-
-
-def product_suffix(name: str | None) -> str | None:
-    """Return S/M/L/XL only when the name is a suffixed Stretch Film label."""
-    match = _SUFFIX_RE.match(name or "")
-    return match.group(1).upper() if match else None
-
-
-def derive_core_size_mm(name: str | None) -> int | None:
-    """Derive core size from a printed product name; None = unknown, never 0."""
-    suffix = product_suffix(name)
-    return CORE_SIZE_BY_SUFFIX.get(suffix) if suffix else None
-
-
-def is_stretch_film(name: str | None) -> bool:
-    """True for the suffixed Stretch Film labels AND the common base name."""
-    key = normalize_product_name(name)
-    return bool(_SUFFIX_RE.match(key) or _BASE_RE.match(key))
-
-
-def base_product_name(name: str | None) -> str | None:
-    """Canonical common item name ('STRETCH FILM') for a suffixed label."""
-    return _BASE_NAME if is_stretch_film(name) else None
 
 
 def find_existing_product(db: Session, name: str, item_code: str = "") -> Product | None:

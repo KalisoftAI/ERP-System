@@ -1359,6 +1359,14 @@ class WeighingTransaction(Base):
     production_record_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Exact weighing instant (UTC naive) and provenance. Set once at receive;
+    # retries, recovery and ERP sync only read these columns.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
+    production_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    gross_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class ProductionRecord(Base):
@@ -1386,6 +1394,10 @@ class ProductionRecord(Base):
     grade: Mapped[str] = mapped_column(String(60), default="")
     micron: Mapped[str] = mapped_column(String(30), default="")
     production_date: Mapped[date] = mapped_column(Date, index=True, default=date.today)
+    # Mirrors the anchored weighing instant from WeighingTransaction. Stored on
+    # the permanent record so Gross/Tare/Net always carry the same time.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
     gross_weight: Mapped[float] = mapped_column(Float, default=0)
     # Applied tare snapshot (NULL = not configured yet — record kept, clearly flagged)
     tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)

@@ -1,7 +1,7 @@
 """Pydantic schemas for request/response validation."""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -1543,6 +1543,11 @@ class WeighingTransactionIn(BaseModel):
     remark: str = ""
     transaction_id: Optional[str] = Field(default=None, max_length=120)
     machine_id: str = Field(default="", max_length=80)
+    # Exact weighing instant in UTC (stored naive, like the rest of the ERP).
+    # When absent the ERP records its receive time; when present it is NEVER
+    # replaced by sync/API submission time. Naive input is interpreted as IST.
+    weighed_at: Optional[datetime] = None
+    weighed_at_source: str = Field(default="", max_length=30)
 
     @field_validator("product", "item_code", "size", "grade", "micron", "box_number", mode="before")
     @classmethod
@@ -1554,6 +1559,32 @@ class WeighingTransactionIn(BaseModel):
     def _blank_to_none(cls, v):
         s = (v or "").strip() if isinstance(v, str) else v
         return s or None
+
+    @field_validator("weighed_at", mode="before")
+    @classmethod
+    def _parse_weighed_at(cls, v):
+        if v is None or v == "":
+            return None
+        if isinstance(v, str):
+            text = v.strip()
+            if not text:
+                return None
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return v
+
+    @field_validator("weighed_at", mode="after")
+    @classmethod
+    def _weighed_at_as_utc(cls, v):
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        return v.astimezone(timezone.utc).replace(tzinfo=None)
+
+    @field_validator("weighed_at_source", mode="before")
+    @classmethod
+    def _upper_weighing_source(cls, v):
+        return str(v or "").strip().upper()[:30]
 
 
 class MachineConfigIn(BaseModel):

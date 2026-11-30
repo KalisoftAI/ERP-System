@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 END_MARKER = "<xpml><end/></xpml>"
@@ -32,9 +32,10 @@ DEFAULT_ENCODING = "cp1252"          # CODEPAGE 1252 in the stream; sample is AS
 DEFAULT_MACHINE_ID = "BS44"
 Y_TOLERANCE = 5                      # px; Weight label/value differ by 3 px
 MAX_FRAME_BYTES = 64 * 1024          # guard against an unbounded TCP buffer
+IST = timezone(timedelta(hours=5, minutes=30))   # Asia/Kolkata has no DST
 
 
-from .product_core_mapping import derive_core_size_mm
+from .product_core_size import derive_core_size_mm
 
 
 class TspParseError(ValueError):
@@ -80,6 +81,10 @@ class ParsedPackingSlip:
     raw_text: str
     raw_hex: str
     machine_id: str = DEFAULT_MACHINE_ID
+    # UTC instant captured from the sticker (if any). None means the sender must
+    # fall back to its first-received timestamp; it is NEVER replaced later.
+    weighed_at: datetime | None = None
+    weighed_at_source: str = ""
 
     def to_payload(
         self, *, transaction_id: str, product_id: int | None = None,
@@ -107,6 +112,11 @@ class ParsedPackingSlip:
             "barcode": None,
             "transaction_id": transaction_id,
             "machine_id": self.machine_id,
+            "weighed_at": (self.weighed_at.isoformat()
+                           if self.weighed_at is not None else None),
+            "weighed_at_source": self.weighed_at_source or (
+                "MACHINE_TSPL" if self.weighed_at is not None else ""
+            ),
         }
         if product_id is not None:
             payload["product_id"] = product_id
@@ -171,6 +181,13 @@ _TEXT_RE = re.compile(
 _BARCODE_RE = re.compile(r'^\s*BARCODE\b.*,\s*"([^"]*)"\s*$', re.I)
 _WEIGHT_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*kg\b", re.I)
 _DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
+_CLOCK_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?")
+_TIMESTAMP_RE = re.compile(
+    r"(?<!\d)(?:(?P<iso>\d{4}-\d{2}-\d{2})|(?P<dmy>\d{1,2}[/-]\d{1,2}[/-]\d{4}))"
+    r"[ T]+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?"
+    r"\s*(?P<tz>Z|[+-]\d{2}:?\d{2})?",
+    re.I,
+)
 
 _LABEL_FIELDS = {
     "product:": "product",
@@ -181,6 +198,12 @@ _LABEL_FIELDS = {
     "micron:": "micron",
     "remark:": "remark",
     "weight:": "gross_weight",
+    "time:": "weighing_time",
+    "weigh time:": "weighing_time",
+    "weighing time:": "weighing_time",
+    "date time:": "weighing_datetime",
+    "datetime:": "weighing_datetime",
+    "timestamp:": "weighing_datetime",
 }
 
 
@@ -231,6 +254,73 @@ def _parse_gross_weight(raw: str) -> float:
     return float(match.group(1))
 
 
+def _to_utc(value: datetime) -> datetime:
+    """Normalize a parsed instant to aware UTC (naive input means local IST)."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=IST)
+    return value.astimezone(timezone.utc)
+
+
+def _parse_clock(raw: str) -> time | None:
+    match = _CLOCK_RE.search(raw or "")
+    if match is None:
+        return None
+    return time(int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def _parse_timestamp_token(raw: str) -> datetime | None:
+    """Parse a date+time token from printer data; return UTC or None.
+
+    Naive machine clocks are interpreted as Asia/Kolkata because the Galaxy
+    BS44 is configured in IST. An explicit ``Z``/offset is always honoured.
+    """
+    match = _TIMESTAMP_RE.search(raw or "")
+    if match is None:
+        return None
+    if match.group("iso"):
+        year, month, day = (int(part) for part in match.group("iso").split("-"))
+    else:
+        day, month, year = (int(part) for part in re.split(r"[/-]", match.group("dmy")))
+    tz_text = (match.group("tz") or "").upper()
+    tzinfo: timezone | None = None
+    if tz_text:
+        if tz_text == "Z":
+            tzinfo = timezone.utc
+        else:
+            sign = 1 if tz_text[0] == "+" else -1
+            digits = tz_text[1:].replace(":", "")
+            tzinfo = timezone(sign * timedelta(hours=int(digits[:2]),
+                                               minutes=int(digits[2:])))
+    try:
+        return _to_utc(datetime(year, month, day, int(match.group("hour")),
+                                int(match.group("minute")),
+                                int(match.group("second") or 0), tzinfo=tzinfo))
+    except ValueError:
+        return None
+
+
+def _extract_weighed_at(labels: dict[str, TextItem], values: list[TextItem],
+                        production_date: date) -> datetime | None:
+    """Use an explicit machine timestamp, then a bare clock + printed date."""
+    for field in ("weighing_datetime", "weighing_time"):
+        label = labels.get(field)
+        if label is None:
+            continue
+        raw = _value_for_label(label, values)
+        if field == "weighing_datetime":
+            stamped = _parse_timestamp_token(raw)
+            if stamped is not None:
+                return stamped
+        clock = _parse_clock(raw)
+        if clock is not None:
+            return _to_utc(datetime.combine(production_date, clock))
+    for item in values:
+        stamped = _parse_timestamp_token(item.value)
+        if stamped is not None:
+            return stamped
+    return None
+
+
 def _barcode_payload(page_text: str) -> str:
     for line in re.split(r"\r\n|\r|\n", page_text):
         match = _BARCODE_RE.match(line)
@@ -265,15 +355,17 @@ def parse_frame(
     if missing:
         raise TspParseError("Missing packing-slip labels: " + ", ".join(missing))
 
+    printed_date = (_parse_date(_value_for_label(labels["date"], values))
+                    if "date" in labels else date.today())
+    weighed_at = _extract_weighed_at(labels, values, printed_date)
+
     return ParsedPackingSlip(
         product=_value_for_label(labels["product"], values),
         box_number=_value_for_label(labels["box_number"], values),
         size=_value_for_label(labels["size"], values),
         grade=_value_for_label(labels["grade"], values) if "grade" in labels else "",
         micron=_value_for_label(labels["micron"], values) if "micron" in labels else "",
-        production_date=_parse_date(
-            _value_for_label(labels["date"], values)
-        ) if "date" in labels else date.today(),
+        production_date=printed_date,
         gross_weight=_parse_gross_weight(
             _value_for_label(labels["gross_weight"], values)
         ),
@@ -282,6 +374,8 @@ def parse_frame(
         raw_text=text,
         raw_hex=raw.hex(),
         machine_id=machine_id,
+        weighed_at=weighed_at,
+        weighed_at_source=("MACHINE_TSPL" if weighed_at is not None else ""),
     )
 
 
