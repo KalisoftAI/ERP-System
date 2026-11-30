@@ -5,7 +5,8 @@ Plain asserts (no pytest dependency). Run from the backend directory:
     python tests/test_production_records.py
 
 Proves the key data-integrity rules:
-  * Net Weight = Gross Weight - Tare Weight (per-Size setting, stored on record)
+  * Net Weight = Gross Weight - Tare Weight (per Film Size + Core Size setting,
+    stored on record)
   * Duplicate transactions / barcodes never create duplicate records or stock
   * Unique Box Number validation (same product + size + date)
   * Missing Tare Weight is never silently accepted (clear PENDING state)
@@ -29,6 +30,9 @@ from app.models import (  # noqa: E402
 )
 from app.schemas import WeighingTransactionIn  # noqa: E402
 from app.services import weighing_service as ws  # noqa: E402
+from app.services.product_core_mapping import (  # noqa: E402
+    derive_core_size_mm, find_existing_product, is_stretch_film,
+)
 from app.services import machine_integration as mi  # noqa: E402
 
 
@@ -39,10 +43,28 @@ def _session():
 
 
 def _tare(db, size="400mm", weight=5.0):
+    """Legacy setting without a core dimension (backward-compatibility path)."""
     s = TareWeightSetting(size=size, tare_weight=weight, uom="kg")
     db.add(s)
     db.flush()
     return s
+
+
+def _core_tare(db, size, core_size_mm, weight):
+    s = TareWeightSetting(size=size, core_size_mm=core_size_mm,
+                          tare_weight=weight, uom="kg")
+    db.add(s)
+    db.flush()
+    return s
+
+
+def _common_product(db):
+    """One shared Stretch Film item code — suffixes are cores, not products."""
+    p = Product(item_code="SF-COMMON", model="STRETCH FILM",
+                name="STRETCH FILM", uom="KG", category=ProductCategory.finished)
+    db.add(p)
+    db.flush()
+    return p
 
 
 def _payload(**kw):
@@ -273,6 +295,147 @@ def test_tare_setting_duplicate_rejected():
     assert ws.tare_setting_exists(db, "250mm") is False
 
 
+# ---------------------------------------------------------------------------
+# Film Size + Core Size two-key tare (additive; 8 mm deliberately unconfigured)
+# ---------------------------------------------------------------------------
+def test_two_key_tare_lookup_and_no_fallback():
+    db = _session()
+    _core_tare(db, "500", 6, 4.0)
+    _core_tare(db, "500", 10, 7.0)
+    _core_tare(db, "500", 12, 8.0)
+    assert ws.find_tare_setting(db, " 500 ", 6).tare_weight == 4.0
+    assert ws.find_tare_setting(db, "500", "10").tare_weight == 7.0
+    assert ws.find_tare_setting(db, "500", 12).tare_weight == 8.0
+    # 8 mm is PENDING — never fall back to another core or to zero.
+    assert ws.find_tare_setting(db, "500", 8) is None
+    assert ws.find_tare_setting(db, "500", 99) is None
+    # Legacy NULL-core setting is only used when no core was supplied.
+    assert ws.find_tare_setting(db, "500") is None
+    _tare(db, "500", 4.2)
+    assert ws.find_tare_setting(db, "500").tare_weight == 4.2
+    assert ws.find_tare_setting(db, "500", 6).tare_weight == 4.0  # still exact
+
+
+def test_two_key_duplicate_check_is_pair_specific():
+    db = _session()
+    s = _core_tare(db, "500", 6, 4.0)
+    assert ws.tare_setting_exists(db, " 500 ", "6") is True
+    assert ws.tare_setting_exists(db, "500", 10) is False
+    assert ws.tare_setting_exists(db, "500") is False            # different key
+    assert ws.tare_setting_exists(db, "500", 6, exclude_id=s.id) is False
+
+
+def test_fixture_b_net_uses_core_tare():
+    """Fixture B values (STRETCH FILM - S / 6 mm core) -> 4 kg -> 26.680 kg."""
+    db = _session()
+    _common_product(db)
+    _core_tare(db, "500", 6, 4.0)
+    payload = _payload(size="500", core_size_mm=6, product="STRETCH FILM - S",
+                       box_number="6", gross_weight=30.680,
+                       production_date=date(2026, 11, 23))
+    res = ws.ingest_weighing_transaction(db, payload, source=ws.SOURCE_MACHINE,
+                                         user_name="Tester")
+    assert res["ok"] and res["status"] == ws.TXN_PROCESSED
+    rec = res["record"]
+    assert rec.core_size_mm == 6 and rec.tare_weight == 4.0
+    assert rec.net_weight == 26.68                     # 30.680 - 4
+    assert rec.inventory_sync_status == ws.SYNC_SYNCED
+    inv = _stock(db, rec.product_id)
+    assert inv is not None and inv.current_stock == 26.68
+
+
+def test_pending_8mm_never_borrows_another_core_then_retries():
+    db = _session()
+    _common_product(db)
+    _core_tare(db, "500", 6, 4.0)
+    _core_tare(db, "500", 10, 7.0)
+    payload = _payload(size="500", core_size_mm=8, product="STRETCH FILM - M",
+                       box_number="7", gross_weight=30.680,
+                       production_date=date(2026, 11, 23))
+    res = ws.ingest_weighing_transaction(db, payload, source=ws.SOURCE_MACHINE,
+                                         user_name="Tester")
+    assert res["ok"]
+    rec = res["record"]
+    assert rec.core_size_mm == 8 and rec.net_weight is None
+    assert rec.inventory_sync_status == ws.SYNC_PENDING
+    assert "core 8 mm" in rec.inventory_sync_error
+    assert _stock(db, rec.product_id) is None
+
+    # Retry before the 8 mm table arrives must stay PENDING (no borrowed tare).
+    ws.reprocess_record(db, rec)
+    assert rec.tare_weight is None and rec.net_weight is None
+    assert rec.inventory_sync_status == ws.SYNC_PENDING
+    assert _stock(db, rec.product_id) is None
+
+    _core_tare(db, "500", 8, 4.5)
+    ws.reprocess_record(db, rec)
+    assert rec.tare_weight == 4.5 and rec.net_weight == 26.18
+    assert rec.inventory_sync_status == ws.SYNC_SYNCED
+    assert _stock(db, rec.product_id).current_stock == 26.18
+
+
+def test_product_suffix_maps_to_core_not_film_size():
+    for suffix, core in (("S", 6), ("M", 8), ("L", 10), ("XL", 12)):
+        name = f"STRETCH FILM - {suffix}"
+        assert derive_core_size_mm(name) == core
+        assert derive_core_size_mm(name.lower()) == core
+        assert is_stretch_film(name)
+    # Film width "500" is independent — it is never read as a core size.
+    assert derive_core_size_mm("Stretch Film 400") is None
+    assert derive_core_size_mm("STRETCH FILM - XX") is None
+
+
+def test_stretch_film_reuses_one_existing_item_code_without_duplicates():
+    db = _session()
+    _core_tare(db, "500", 6, 4.0)
+    payload = _payload(size="500", product="STRETCH FILM - S", box_number="6",
+                       gross_weight=30.680, production_date=date(2026, 11, 23))
+    # No master row: fail clearly instead of creating a 2nd Stretch Film item.
+    first = ws.ingest_weighing_transaction(db, payload, source=ws.SOURCE_MACHINE,
+                                           user_name="Tester")
+    assert first["status"] == ws.TXN_FAILED
+    assert "No existing product master" in first["error"]
+    assert db.scalars(select(Product)).all() == []
+
+    # One common master record is reused by every suffix.
+    common = Product(item_code="SF-COMMON", model="STRETCH FILM",
+                     name="STRETCH FILM", uom="KG", category=ProductCategory.finished)
+    db.add(common)
+    db.flush()
+    for suffix in ("S", "M", "L", "XL"):
+        assert find_existing_product(db, f"STRETCH FILM - {suffix}").id == common.id
+
+    second = ws.ingest_weighing_transaction(
+        db, _payload(size="500", product="STRETCH FILM - S", box_number="6",
+                     gross_weight=30.680, production_date=date(2026, 11, 23)),
+        source=ws.SOURCE_MACHINE, user_name="Tester",
+    )
+    assert second["ok"]
+    rec = second["record"]
+    assert rec.product_id == common.id            # common item code reused
+    assert rec.core_size_mm == 6                  # derived from suffix S
+    assert rec.size == "500"                      # film size unchanged
+    assert rec.net_weight == 26.68
+    assert db.scalars(select(Product)).all() == [common]
+
+
+def test_negative_net_with_core_tare_is_rejected():
+    """Fixture A values with 10 mm core tare -> net -3.730 -> no stock."""
+    db = _session()
+    _common_product(db)
+    _core_tare(db, "500", 10, 7.0)
+    payload = _payload(size="500", core_size_mm=10, product="STRETCH FILM - L",
+                       box_number="42", gross_weight=3.270,
+                       production_date=date(2026, 11, 24))
+    res = ws.ingest_weighing_transaction(db, payload, source=ws.SOURCE_MACHINE,
+                                         user_name="Tester")
+    assert res["status"] == ws.TXN_FAILED
+    assert "below the configured tare" in res["error"]
+    assert "core 10 mm" in res["error"]
+    assert db.scalars(select(ProductionRecord)).all() == []
+    assert db.scalars(select(StockMovement)).all() == []
+
+
 if __name__ == "__main__":
     test_record_created_net_calculated_stock_posted()
     test_existing_product_reused_unchanged()
@@ -289,4 +452,11 @@ if __name__ == "__main__":
     test_machine_adapter_placeholders()
     test_simulation_end_to_end()
     test_tare_setting_duplicate_rejected()
+    test_two_key_tare_lookup_and_no_fallback()
+    test_two_key_duplicate_check_is_pair_specific()
+    test_fixture_b_net_uses_core_tare()
+    test_pending_8mm_never_borrows_another_core_then_retries()
+    test_product_suffix_maps_to_core_not_film_size()
+    test_stretch_film_reuses_one_existing_item_code_without_duplicates()
+    test_negative_net_with_core_tare_is_rejected()
     print("Production records (weighing) self-check passed.")

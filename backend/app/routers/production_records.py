@@ -6,8 +6,9 @@ static paths below (/records, /settings/…, /machine/…) win over the existing
 `/production/{order_id}` int-parameter routes.
 
 Business rules implemented here:
-  * Net Weight = Gross Weight - Tare Weight (tare resolved per Size at capture
-    time and stored on the record — historical records never change).
+  * Net Weight = Gross Weight - Tare Weight (tare resolved per Film Size +
+    Core Size at capture time and stored on the record — historical records
+    never change).
   * Inventory receives NET weight only, exactly once per box, traceable via
     inventory_movement_id <-> stock_movements (ref_type='production_record').
   * Duplicate transactions never create duplicate records or duplicate stock.
@@ -28,11 +29,12 @@ from ..auth import CurrentUser, AllStaff, ManagerOrAdmin
 from ..crud import get_or_404, write_audit
 from ..database import get_db
 from ..models import (
-    ProductionRecord, TareWeightSetting, WeighingTransaction,
+    MachineConnection, ProductionRecord, TareWeightSetting, WeighingTransaction,
 )
 from ..schemas import MachineConfigIn, TareWeightSettingIn, TareWeightSettingUpdate, WeighingTransactionIn
 from ..services import machine_integration as mi
 from ..services import weighing_service as ws
+from ..services import weighing_tcp
 
 router = APIRouter(prefix="/production", tags=["production-records"])
 
@@ -51,7 +53,8 @@ def _serialize_record(r: ProductionRecord) -> dict:
         "product": {"id": p.id, "model": p.model, "item_code": p.item_code,
                     "uom": p.uom} if p else None,
         "product_name": r.product_name or (p.model if p else ""),
-        "size": r.size, "grade": r.grade, "micron": r.micron,
+        "size": r.size, "core_size_mm": r.core_size_mm,
+        "grade": r.grade, "micron": r.micron,
         "production_date": r.production_date,
         "gross_weight": r.gross_weight,
         "tare_weight": r.tare_weight,
@@ -88,7 +91,8 @@ def _serialize_txn(t: WeighingTransaction) -> dict:
 
 def _serialize_setting(s: TareWeightSetting) -> dict:
     return {
-        "id": s.id, "size": s.size, "tare_weight": s.tare_weight, "uom": s.uom,
+        "id": s.id, "size": s.size, "core_size_mm": s.core_size_mm,
+        "tare_weight": s.tare_weight, "uom": s.uom,
         "is_active": s.is_active, "notes": s.notes or "",
         "created_by": s.created_by or "", "updated_by": s.updated_by or "",
         "created_at": s.created_at, "updated_at": s.updated_at,
@@ -130,18 +134,27 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
 # ===========================================================================
 @router.get("/settings/tare-weights", response_model=dict)
 def list_tare_settings(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
-    rows = db.scalars(select(TareWeightSetting).order_by(TareWeightSetting.size)).all()
+    rows = db.scalars(
+        select(TareWeightSetting).order_by(
+            TareWeightSetting.size, TareWeightSetting.core_size_mm)
+    ).all()
     return {"items": [_serialize_setting(s) for s in rows], "total": len(rows)}
 
 
 @router.post("/settings/tare-weights", response_model=dict, status_code=status.HTTP_201_CREATED)
 def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depends(get_db)],
                         user: ManagerOrAdmin):
-    if ws.tare_setting_exists(db, body.size):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail=f"A tare weight for size '{body.size}' already exists")
+    core = ws.normalize_core_size(body.core_size_mm)
+    if ws.tare_setting_exists(db, body.size, core):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(f"A tare weight for size '{body.size}' / core {core:g} mm already exists"
+                    if core is not None else
+                    f"A tare weight for size '{body.size}' (no core) already exists"),
+        )
     s = TareWeightSetting(
         size=" ".join(body.size.split()).strip(),
+        core_size_mm=core,
         tare_weight=body.tare_weight, uom=body.uom or "kg",
         notes=body.notes or "", created_by=user.full_name or user.username,
         updated_by=user.full_name or user.username,
@@ -150,7 +163,8 @@ def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depend
     db.commit()
     db.refresh(s)
     write_audit(db, user, "CREATE", "tare_weight_settings", s.id,
-                f"Tare weight {s.tare_weight:g} {s.uom} for size {s.size}")
+                f"Tare weight {s.tare_weight:g} {s.uom} for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""))
     return _serialize_setting(s)
 
 
@@ -161,9 +175,18 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
     was applied at capture time — only future records use the new value."""
     s = get_or_404(db, TareWeightSetting, setting_id)
     data = body.model_dump(exclude_unset=True)
-    if data.get("size") and ws.tare_setting_exists(db, data["size"], exclude_id=s.id):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail=f"A tare weight for size '{data['size']}' already exists")
+    effective_size = data.get("size") or s.size
+    effective_core = (
+        ws.normalize_core_size(data["core_size_mm"])
+        if data.get("core_size_mm") is not None else ws.normalize_core_size(s.core_size_mm)
+    )
+    if ws.tare_setting_exists(db, effective_size, effective_core, exclude_id=s.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(f"A tare weight for size '{effective_size}' / core {effective_core:g} mm "
+                    "already exists" if effective_core is not None else
+                    f"A tare weight for size '{effective_size}' (no core) already exists"),
+        )
     for key, value in data.items():
         if value is not None and hasattr(s, key):
             setattr(s, key, " ".join(value.split()).strip() if key == "size" else value)
@@ -171,7 +194,9 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
     db.commit()
     db.refresh(s)
     write_audit(db, user, "UPDATE", "tare_weight_settings", s.id,
-                f"Updated tare weight for size {s.size}", changes=data)
+                f"Updated tare weight for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""),
+                changes=data)
     return _serialize_setting(s)
 
 
@@ -184,7 +209,8 @@ def delete_tare_setting(setting_id: int, db: Annotated[Session, Depends(get_db)]
     db.delete(s)
     db.commit()
     write_audit(db, user, "DELETE", "tare_weight_settings", setting_id,
-                f"Deleted tare weight setting for size {s.size}")
+                f"Deleted tare weight setting for size {s.size}"
+                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -227,12 +253,13 @@ def machine_status(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
         },
         "last_transaction": _serialize_txn(last_txn) if last_txn else None,
         "last_record": _serialize_record(last_record) if last_record else None,
+        "receiver": weighing_tcp.weighing_tcp_receiver.status(),
         "integration_note": (
-            "Preparation only — no live machine communication. Real transport "
-            "(RS232 / USB Serial / TCP-IP / vendor API) is enabled after the "
-            "machine technician provides the machine model, protocol, port "
-            "details and sample data format. SIMULATION mode demonstrates the "
-            "receiving workflow without a real machine."
+            "TCP receiver listens for the Galaxy BS44 print stream forwarded by "
+            "the USR-TCP232-302. It is opt-in: WEIGHING_TCP_ENABLED=true plus a "
+            "saved TCP_IP connection (or an explicit manager Start action). "
+            "RS232 / USB Serial / vendor API remain preparation-only placeholders; "
+            "SIMULATION demonstrates the workflow without a real machine."
         ),
     }
 
@@ -251,6 +278,39 @@ def save_machine_config(body: MachineConfigIn, db: Annotated[Session, Depends(ge
     write_audit(db, user, "UPDATE", "machine_connections", conn.id,
                 f"Saved machine connection config ({conn.connection_type})")
     return mi.serialize_connection(conn)
+
+
+@router.post("/machine/receiver/start", response_model=dict)
+def start_tcp_receiver(db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin):
+    """Open the weighing TCP listener (manager/admin only).
+
+    Requires a saved TCP_IP connection config. This is an explicit runtime
+    action — no DB row is changed by opening the socket.
+    """
+    conn = db.scalar(select(MachineConnection).order_by(MachineConnection.id).limit(1))
+    if conn is None or conn.connection_type != "TCP_IP":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Save the machine connection as TCP_IP before starting the receiver",
+        )
+    try:
+        result = weighing_tcp.weighing_tcp_receiver.start()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    write_audit(db, user, "UPDATE", "machine_connections", conn.id,
+                f"Started weighing TCP receiver on {result['host']}:{result['port']}")
+    return result
+
+
+@router.post("/machine/receiver/stop", response_model=dict)
+def stop_tcp_receiver(db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin):
+    """Close the weighing TCP listener (manager/admin only)."""
+    result = weighing_tcp.weighing_tcp_receiver.stop()
+    conn = db.scalar(select(MachineConnection).order_by(MachineConnection.id).limit(1))
+    if conn is not None:
+        write_audit(db, user, "UPDATE", "machine_connections", conn.id,
+                    "Stopped weighing TCP receiver")
+    return result
 
 
 @router.post("/machine/transactions", response_model=dict)

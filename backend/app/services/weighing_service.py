@@ -6,8 +6,9 @@ It is deliberately decoupled from any machine communication (that lives in
 API, the clearly-labelled simulation mode, or a manual entry form — all three
 funnel through the same `ingest_weighing_transaction` pipeline:
 
-    validate -> dedupe (transaction uid / barcode) -> tare lookup
-    -> Net = Gross - Tare -> save ProductionRecord -> post Inventory (net only)
+    validate -> dedupe (transaction uid / barcode)
+    -> tare lookup (Film Size + Core Size) -> Net = Gross - Tare
+    -> save ProductionRecord -> post Inventory (net only)
 
 Safety rules:
   * A duplicate transaction NEVER creates a second record or a second stock
@@ -35,6 +36,9 @@ from sqlalchemy.orm import Session
 from ..models import (
     MovementType, Product, ProductCategory, ProductSourceType,
     ProductionRecord, StockMovement, TareWeightSetting, WeighingTransaction,
+)
+from .product_core_mapping import (
+    derive_core_size_mm, find_existing_product, is_stretch_film,
 )
 from .stock_service import apply_movement, reverse_and_remove_ref
 
@@ -77,28 +81,61 @@ def normalize_size(size: str | None) -> str:
     return "".join((size or "").split()).lower()
 
 
-def find_tare_setting(db: Session, size: str) -> TareWeightSetting | None:
-    """Active Tare Weight Setting for a size (normalized, case-insensitive)."""
+def normalize_core_size(core_size_mm: int | str | None) -> int | None:
+    """Normalize an optional core size to an int; blank/None stays None.
+
+    8 mm core tare information is PENDING. A missing core never becomes 0 and
+    never resolves to a different core's setting.
+    """
+    if core_size_mm is None or core_size_mm == "":
+        return None
+    return int(core_size_mm)
+
+
+def _matches_keys(row: TareWeightSetting, size_key: str,
+                  core_size_mm: int | None) -> bool:
+    """Exact two-key match. A supplied core must match that core ONLY; there
+    is deliberately no fallback to another core or to a legacy NULL-core row.
+    """
+    if normalize_size(row.size) != size_key:
+        return False
+    if core_size_mm is None:
+        return row.core_size_mm is None       # legacy setting, no core dimension
+    return row.core_size_mm == core_size_mm
+
+
+def find_tare_setting(db: Session, size: str,
+                      core_size_mm: int | str | None = None) -> TareWeightSetting | None:
+    """Active Tare Weight Setting for (Film Size, Core Size).
+
+    ``size`` comparison is normalized (case/whitespace-insensitive).
+    ``core_size_mm=None`` intentionally matches only legacy NULL-core settings,
+    so a machine transaction with a known core can NEVER silently pick up a
+    tare belonging to a different core.
+    """
     target = normalize_size(size)
     if not target:
         return None
+    core = normalize_core_size(core_size_mm)
     rows = db.scalars(
         select(TareWeightSetting).where(TareWeightSetting.is_active == True)  # noqa: E712
     ).all()
     for r in rows:
-        if normalize_size(r.size) == target:
+        if _matches_keys(r, target, core):
             return r
     return None
 
 
-def tare_setting_exists(db: Session, size: str, exclude_id: int | None = None) -> bool:
-    """Normalized (case/whitespace-insensitive) duplicate check for a size."""
+def tare_setting_exists(db: Session, size: str, core_size_mm: int | str | None = None,
+                        exclude_id: int | None = None) -> bool:
+    """Normalized duplicate check for the SAME (Film Size, Core Size) pair."""
     target = normalize_size(size)
+    core = normalize_core_size(core_size_mm)
     stmt = select(TareWeightSetting)
     if exclude_id is not None:
         stmt = stmt.where(TareWeightSetting.id != exclude_id)
     rows = db.scalars(stmt).all()
-    return any(normalize_size(r.size) == target for r in rows)
+    return any(_matches_keys(r, target, core) for r in rows)
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +180,34 @@ def resolve_weighing_product(
     db.add(prod)
     db.flush()
     return prod
+
+
+def resolve_product_for_transaction(
+    db: Session, product_id: int | None, product_name: str, item_code: str = ""
+) -> Product | None:
+    """Resolve the master product for a weighing transaction.
+
+    Stretch Film labels (S/M/L/XL) MUST reuse an existing item code — the
+    four suffixes are core sizes of ONE product, not four products. If no
+    master row exists, the transaction fails with a clear configuration error
+    instead of silently creating a duplicate product record.
+
+    All other names keep the existing lazy-creation behaviour unchanged.
+    """
+    if product_id:
+        return db.get(Product, product_id)
+    name = " ".join((product_name or "").split()).strip()
+    if is_stretch_film(name):
+        existing = find_existing_product(db, name, item_code)
+        if existing is None:
+            raise ValueError(
+                f"No existing product master found for '{name}'. Map this printed "
+                "name to the common Stretch Film item code in the Product master "
+                "before weighing — machine transactions never create duplicate "
+                "Stretch Film products."
+            )
+        return existing
+    return resolve_weighing_product(db, product_id, name, item_code)
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +260,9 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
     Runs inside a savepoint (caller wraps with db.begin_nested) so a failure
     never loses the inbox transaction row.
     """
-    product = resolve_weighing_product(db, payload.product_id, payload.product, payload.item_code)
+    product = resolve_product_for_transaction(
+        db, payload.product_id, payload.product, payload.item_code
+    )
     if product is None:
         raise ValueError("Product is required — provide product_id or a product/model name")
 
@@ -230,15 +297,24 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
                 f"(production record #{existing_bc.id})"
             )
 
-    # Tare lookup: missing configuration is NOT silently accepted — the record
-    # is saved with a clear PENDING state and error text for the UI.
-    tare_setting = find_tare_setting(db, payload.size)
+    # Tare lookup uses BOTH keys: Film Size (from the slip) + Core Size (from
+    # the product suffix). Missing configuration is NOT silently accepted —
+    # the record is saved with a clear PENDING state and error text for the UI.
+    core_size_mm = normalize_core_size(getattr(payload, "core_size_mm", None))
+    if core_size_mm is None:
+        # Derive from the printed product suffix when the sender did not supply
+        # it explicitly (manual entry / older gateway payloads).
+        core_size_mm = derive_core_size_mm(getattr(payload, "product", ""))
+    tare_setting = find_tare_setting(db, payload.size, core_size_mm)
     tare = float(tare_setting.tare_weight) if tare_setting else None
     net = None
     sync_error = ""
+    key_label = f"size '{payload.size}'" + (
+        f" / core {core_size_mm:g} mm" if core_size_mm is not None else ""
+    )
     if tare is None:
         sync_error = (
-            f"No tare weight configured for size '{payload.size}'. "
+            f"No tare weight configured for {key_label}. "
             "Configure it under Tare Weight Settings, then use Retry Sync."
         )
     else:
@@ -246,7 +322,7 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
         if net < 0:
             raise ValueError(
                 f"Gross weight {payload.gross_weight:g} kg is below the configured tare "
-                f"weight {tare:g} kg for size '{payload.size}'"
+                f"weight {tare:g} kg for {key_label}"
             )
 
     record = ProductionRecord(
@@ -255,6 +331,7 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
         product_id=product.id,
         product_name=product.model or payload.product,
         size=" ".join(payload.size.split()).strip(),
+        core_size_mm=core_size_mm,
         grade=payload.grade or "",
         micron=payload.micron or "",
         production_date=payload.production_date,
@@ -386,11 +463,18 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
     if the movement already exists).
     """
     if record.tare_weight is None:
-        setting = find_tare_setting(db, record.size)
+        # Reuse the core size captured with the record so a retry can NEVER
+        # adopt a tare belonging to a different core (especially 8 mm, which
+        # stays unconfigured until its table is provided).
+        core_size_mm = normalize_core_size(record.core_size_mm)
+        setting = find_tare_setting(db, record.size, core_size_mm)
         if setting is None:
+            key_label = f"size '{record.size}'" + (
+                f" / core {core_size_mm:g} mm" if core_size_mm is not None else ""
+            )
             record.inventory_sync_status = SYNC_PENDING
             record.inventory_sync_error = (
-                f"No tare weight configured for size '{record.size}'. "
+                f"No tare weight configured for {key_label}. "
                 "Configure it under Tare Weight Settings, then use Retry Sync."
             )
             db.commit()

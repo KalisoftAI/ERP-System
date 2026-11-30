@@ -1483,6 +1483,7 @@ class StandardSizeOut(StandardSizeBase, ORMModel):
 # ------------------------- Production Records (weighing machine) -------------------------
 class TareWeightSettingIn(BaseModel):
     size: str = Field(min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     tare_weight: float = Field(gt=0)
     uom: str = Field(default="kg", max_length=20)
     notes: str = ""
@@ -1492,13 +1493,28 @@ class TareWeightSettingIn(BaseModel):
     def _strip_size(cls, v):
         return " ".join(str(v or "").split()).strip()
 
+    @field_validator("core_size_mm", mode="before")
+    @classmethod
+    def _blank_core_to_none(cls, v):
+        if v is None or v == "":
+            return None
+        return v
+
 
 class TareWeightSettingUpdate(BaseModel):
     size: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     tare_weight: Optional[float] = Field(default=None, gt=0)
     uom: Optional[str] = Field(default=None, max_length=20)
     is_active: Optional[bool] = None
     notes: Optional[str] = None
+
+    @field_validator("core_size_mm", mode="before")
+    @classmethod
+    def _blank_core_to_none(cls, v):
+        if v is None or v == "":
+            return None
+        return v
 
 
 class WeighingTransactionIn(BaseModel):
@@ -1515,6 +1531,9 @@ class WeighingTransactionIn(BaseModel):
     product: str = Field(default="", max_length=500)   # product/model text from the machine
     item_code: str = Field(default="", max_length=120)
     size: str = Field(min_length=1, max_length=60)
+    # Film size is `size`; core size is derived from the product suffix and
+    # carried here so the tare lookup uses BOTH keys. Never guessed from size.
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     grade: str = Field(default="", max_length=60)
     micron: str = Field(default="", max_length=30)
     production_date: date = Field(default_factory=date.today)
