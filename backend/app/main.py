@@ -589,7 +589,7 @@ def on_shutdown():
 
 @app.get("/", include_in_schema=False)
 def root():
-    if _FRONTEND_DIST.exists():
+    if _FRONTEND_DIST is not None and _FRONTEND_DIST.exists():
         return _serve_frontend("")
     return RedirectResponse(url="/docs")
 
@@ -649,6 +649,8 @@ def _resolve_frontend_dist() -> Path | None:
     SPA refresh works regardless of how the container is started."""
     candidates = [
         Path(__file__).resolve().parent.parent / "frontend" / "dist",
+        # Local dev: backend/app/main.py -> repo root/frontend/dist
+        Path(__file__).resolve().parent.parent.parent / "frontend" / "dist",
         Path.cwd() / "frontend" / "dist",
         Path("/app") / "frontend" / "dist",
         Path("/workspace") / "frontend" / "dist",
