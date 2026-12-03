@@ -343,3 +343,30 @@ Payload fields (all UTC):
 Heartbeat failures are logged and retried with bounded exponential backoff.
 They never interrupt TCP reception, the local SQLite queue or transaction
 forwarding. The service stops the heartbeat thread cleanly on shutdown.
+
+
+## Supported weighing input formats
+
+The Bridge accepts both:
+
+1. TSPL/XPML print jobs ending with `<xpml><end/></xpml>`.
+2. Plain ASCII weighing reports framed by dashed lines, for example::
+
+       ----------------------------------------
+       Batch No: 021226w
+       Serial No.: 19
+       Start Date: 03/12/2026 Thu
+       Start Time: 07:02:52 PM
+       Size: 300
+       Grade: HG
+       Micron: 51
+       PLU NAME: STRETCH FILM - XL
+       Gross Weight: 4.905 kg
+       ----------------------------------------
+
+ASCII reports are parsed only when mandatory fields are present
+(`PLU NAME`, `Serial No.`, `Size` and `Gross Weight`).
+`Start Date + Start Time` is interpreted as IST and converted to UTC.
+Framing works across fragmented TCP packets and does not depend on connection
+closure. The raw-frame hash remains the dedupe anchor, so replaying identical
+bytes cannot create duplicate production records or inventory movements.

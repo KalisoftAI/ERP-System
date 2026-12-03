@@ -11,7 +11,9 @@ from .config import BridgeConfig
 from .forwarder import Forwarder
 from .heartbeat import HeartbeatSender
 from .logging_setup import configure_logging
-from .parser import make_transaction_id, parse_frame
+from .parser import (
+    is_ascii_report, make_transaction_id, parse_ascii_report, parse_frame,
+)
 from .queue import (
     FAILED_REVIEW, IN_FLIGHT, PARSE_FAILED_REVIEW, PENDING, QueueStore,
 )
@@ -52,8 +54,14 @@ class WeighingBridge:
         payload: dict[str, Any] | None = None
         parse_error = ""
         try:
-            slip = parse_frame(raw, encoding=self.config.server.encoding,
-                               machine_id=machine_id)
+            if is_ascii_report(raw):
+                slip = parse_ascii_report(
+                    raw, encoding=self.config.server.encoding,
+                    machine_id=machine_id,
+                )
+            else:
+                slip = parse_frame(raw, encoding=self.config.server.encoding,
+                                   machine_id=machine_id)
             payload = slip.to_payload(transaction_id=uid)
             if payload is not None and not payload.get("weighed_at"):
                 payload["weighed_at"] = first_received_at.isoformat()

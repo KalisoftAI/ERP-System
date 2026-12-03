@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .config import BridgeConfig
-from .parser import TspFrameBuffer
+from .parser import DualFrameBuffer
 
 CHUNK_BYTES = 4096
 BACKLOG = 8
@@ -143,7 +143,7 @@ class TcpReceiver:
             thread.start()
 
     def _client_loop(self, client: socket.socket, peer: str) -> None:
-        buffer = TspFrameBuffer(
+        buffer = DualFrameBuffer(
             max_bytes=self.config.server.max_frame_bytes,
         )
         frame_started_at: datetime | None = None
