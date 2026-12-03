@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Plus, Pencil, X, Trash2, Copy, Share2, Printer, Search, Image, Package } from 'lucide-react'
 import html2canvas from 'html2canvas'
 import api from '../lib/api'
+import { sortPackagingLines } from '../lib/packaging'
 import { PageHeader, Card, Modal, Loading, Empty, SearchSelect } from '../components/ui'
 import Table from '../components/Table'
 const today = () => new Date().toISOString().slice(0, 10)
@@ -544,7 +545,7 @@ const setDefaultLess = (value) => {
   // ---- document HTML builder ----
   const buildHtml = (d) => {
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
-    const lineRows = (d.lines || []).map((l) =>
+    const lineRows = sortPackagingLines(d.lines).map((l) =>
       `<tr>
         <td class="c">${l.sr_no}</td>
         <td class="r">${fmtWt(l.gross_wt)}</td>

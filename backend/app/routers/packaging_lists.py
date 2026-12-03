@@ -19,9 +19,14 @@ from ..schemas import PackagingListCreate, PackagingListUpdate, PackagingListOut
 router = APIRouter(prefix="/packaging-lists", tags=["packaging-lists"])
 
 
-def _next_list_no(db: Session) -> str:
-    """Generate the next sequential packaging-list number for today."""
-    prefix = f"PKL-{date.today():%Y%m%d}-"
+def _next_list_no(db: Session, list_date: date | None = None) -> str:
+    """Generate the next sequential packaging-list number for the selected date.
+
+    ``list_date`` defaults to today for callers that do not supply one, while
+    the create flow passes the operator-selected packing date.
+    """
+    target_date = list_date or date.today()
+    prefix = f"PKL-{target_date:%Y%m%d}-"
     rows = db.execute(
         select(PackagingList.list_no).where(PackagingList.list_no.like(f"{prefix}%"))
     ).scalars().all()
@@ -123,7 +128,10 @@ def _serialize(pl: PackagingList) -> dict[str, Any]:
                 "less": float(ln.less or 0),
                 "net_wt": float(ln.net_wt or 0),
             }
-            for ln in pl.lines
+            for ln in sorted(
+                pl.lines,
+                key=lambda ln: (ln.sr_no if ln.sr_no is not None else 0, ln.id or 0),
+            )
         ],
         "created_by": {
             "id": creator.id,
@@ -196,7 +204,7 @@ def create_packaging_list(
 
     customer_id, customer_name = _resolve_customer(db, data)
     pl = PackagingList(
-        list_no=data.list_no or _next_list_no(db),
+        list_no=data.list_no or _next_list_no(db, data.list_date),
         list_date=data.list_date,
         customer_id=customer_id,
         customer_name=customer_name,

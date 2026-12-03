@@ -546,6 +546,12 @@ def _bridge_status_block(db: Session, conn: MachineConnection | None) -> dict:
     except (ValueError, TypeError):
         clients = []
 
+    # Fall back to the connected client list when no TCP_IP ip_address is
+    # saved in the machine connection config, so the dashboard never shows
+    # "—" while a converter is actually connected.
+    if not converter_ip and clients:
+        converter_ip = clients[0]
+
     if not fresh:
         listener_state = "unknown"
         converter_state = "unknown"
