@@ -81,6 +81,39 @@ def _weighing_fields(value: datetime | None, source: str = "") -> dict:
     }
 
 
+def _raw_payload_product_name(txn: WeighingTransaction | None) -> str | None:
+    """Return the original machine PLU name stored in the weighing inbox.
+
+    ProductionRecord.product_name is the common Product Master model (currently
+    the legacy "STRETCH FIM - M"). For operator-facing records we display the
+    exact PLU name printed by the machine, without changing product_id or any
+    historical row.
+    """
+    if txn is None or not txn.raw_payload:
+        return None
+    try:
+        raw = json.loads(txn.raw_payload)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("product") or raw.get("product_name") or raw.get("plu_name")
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return None
+
+
+def _display_product_name(r: ProductionRecord) -> str:
+    """Operator-facing product name: original PLU first, then stored fallback."""
+    return (
+        _raw_payload_product_name(r.transaction)
+        or r.product_name
+        or (r.product.model if r.product else "")
+        or ""
+    )
+
+
 def _serialize_record(r: ProductionRecord) -> dict:
     p = r.product
     txn = r.transaction
@@ -91,7 +124,7 @@ def _serialize_record(r: ProductionRecord) -> dict:
         "product_id": r.product_id,
         "product": {"id": p.id, "model": p.model, "item_code": p.item_code,
                     "uom": p.uom} if p else None,
-        "product_name": r.product_name or (p.model if p else ""),
+        "product_name": _display_product_name(r),
         "size": r.size, "core_size_mm": r.core_size_mm,
         "grade": r.grade, "micron": r.micron,
         "production_date": r.production_date,
@@ -148,11 +181,16 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
                    sync_status, record_status):
     if search:
         like = f"%{search}%"
+        stmt = stmt.outerjoin(
+            WeighingTransaction,
+            ProductionRecord.machine_transaction_id == WeighingTransaction.id,
+        )
         stmt = stmt.where(or_(
             ProductionRecord.box_number.ilike(like),
             ProductionRecord.barcode.ilike(like),
             ProductionRecord.product_name.ilike(like),
             ProductionRecord.remark.ilike(like),
+            WeighingTransaction.raw_payload.ilike(like),
         ))
     if product_id:
         stmt = stmt.where(ProductionRecord.product_id == product_id)
@@ -872,7 +910,7 @@ def records_csv(
             display["weighing_date"] or "", display["weighing_time"] or "",
             display["weighed_at_source"] or "",
             r.box_number, r.barcode or "",
-            r.product_name or (r.product.model if r.product else ""),
+            _display_product_name(r),
             r.product.item_code if r.product else "",
             r.size, r.grade, r.micron,
             r.gross_weight,
