@@ -498,6 +498,31 @@ def ingest_weighing_transaction(db: Session, payload, *, source: str, user_name:
             "error": "", "transaction": txn, "record": record}
 
 
+def _core_size_for_record(db: Session, record: ProductionRecord) -> int | None:
+    """Resolve the record's core size, including historical NULL-core rows.
+
+    Prefer the captured core. When it is NULL, derive it from the ORIGINAL
+    machine payload (not from a possibly renamed master). This never guesses
+    from the film width and never falls back to a different core.
+    """
+    captured = normalize_core_size(record.core_size_mm)
+    if captured is not None:
+        return captured
+
+    product_name = ""
+    if record.machine_transaction_id:
+        txn = db.get(WeighingTransaction, record.machine_transaction_id)
+        if txn is not None and txn.raw_payload:
+            try:
+                raw = json.loads(txn.raw_payload)
+                product_name = raw.get("product") or raw.get("product_name") or ""
+            except (TypeError, ValueError):
+                product_name = ""
+    if not product_name:
+        product_name = record.product_name or ""
+    return derive_core_size_mm(product_name)
+
+
 def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
     """Complete a PENDING/FAILED record: fill missing tare (once) + post stock.
 
@@ -510,7 +535,7 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
         # Reuse the core size captured with the record so a retry can NEVER
         # adopt a tare belonging to a different core (especially 8 mm, which
         # stays unconfigured until its table is provided).
-        core_size_mm = normalize_core_size(record.core_size_mm)
+        core_size_mm = _core_size_for_record(db, record)
         setting = find_tare_setting(db, record.size, core_size_mm)
         if setting is None:
             key_label = f"size '{record.size}'" + (
@@ -524,6 +549,7 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
             _sync_transaction_weights(db, record)
             db.commit()
             return record
+        record.core_size_mm = core_size_mm
         record.tare_weight = float(setting.tare_weight)
         record.tare_weight_setting_id = setting.id
         record.net_weight = round(float(record.gross_weight or 0) - record.tare_weight, 3)
@@ -548,6 +574,73 @@ def reprocess_record(db: Session, record: ProductionRecord) -> ProductionRecord:
     _sync_transaction_weights(db, record)
     db.commit()
     return record
+
+
+def recalculate_tare_missing(db: Session, *, dry_run: bool = True) -> dict[str, Any]:
+    """Safely recalculate eligible historical Tare Missing records.
+
+    Eligibility is deliberately narrow: net/tare are both missing, an active
+    tare setting exists for the derived (Film Size, Core Size), and gross is
+    not below tare. Nothing is updated for other records. ``reprocess_record``
+    keeps inventory posting exactly-once.
+    """
+    records = db.scalars(
+        select(ProductionRecord)
+        .where(
+            ProductionRecord.net_weight.is_(None),
+            ProductionRecord.tare_weight.is_(None),
+            ProductionRecord.inventory_sync_status.in_((SYNC_PENDING, SYNC_FAILED)),
+        )
+        .order_by(ProductionRecord.id)
+    ).all()
+
+    eligible_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for record in records:
+        core = _core_size_for_record(db, record)
+        setting = find_tare_setting(db, record.size, core)
+        if setting is None:
+            skipped.append({
+                "id": record.id,
+                "reason": f"No active tare for size '{record.size}' / core {core}",
+            })
+            continue
+        if float(record.gross_weight or 0) < float(setting.tare_weight):
+            skipped.append({
+                "id": record.id,
+                "reason": (
+                    f"Gross {record.gross_weight:g} kg is below tare "
+                    f"{setting.tare_weight:g} kg"
+                ),
+            })
+            continue
+        eligible_ids.append(record.id)
+
+    result: dict[str, Any] = {
+        "dry_run": dry_run,
+        "eligible_count": len(eligible_ids),
+        "eligible_ids": eligible_ids,
+        "skipped": skipped,
+    }
+    if dry_run:
+        return result
+
+    updated: list[dict[str, Any]] = []
+    for record_id in eligible_ids:
+        record = reprocess_record(db, db.get(ProductionRecord, record_id))
+        updated.append({
+            "id": record.id,
+            "product_id": record.product_id,
+            "size": record.size,
+            "core_size_mm": record.core_size_mm,
+            "gross_weight": record.gross_weight,
+            "tare_weight": record.tare_weight,
+            "net_weight": record.net_weight,
+            "inventory_sync_status": record.inventory_sync_status,
+        })
+    result["updated"] = updated
+    result["updated_count"] = len(updated)
+    return result
 
 
 def delete_record_and_reverse_stock(db: Session, record: ProductionRecord) -> None:

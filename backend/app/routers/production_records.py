@@ -930,6 +930,24 @@ def create_record(body: WeighingTransactionIn, db: Annotated[Session, Depends(ge
     return _serialize_record(record)
 
 
+@router.post("/records/recalculate-tare-missing", response_model=dict)
+def recalculate_tare_missing_records(
+    db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin,
+    dry_run: bool = Query(True, description="Preview eligible records without updating"),
+):
+    """Recalculate only eligible historical Tare Missing records.
+
+    Uses existing active tare settings and the original machine payload to
+    derive a missing core size. Inventory posting remains exactly-once.
+    """
+    result = ws.recalculate_tare_missing(db, dry_run=dry_run)
+    write_audit(
+        db, user, "UPDATE", "production_records", None,
+        f"Recalculate tare missing (dry_run={dry_run}, eligible={result['eligible_count']})",
+    )
+    return result
+
+
 @router.get("/records/{record_id}", response_model=dict)
 def get_record(record_id: int, db: Annotated[Session, Depends(get_db)], _: CurrentUser):
     return _serialize_record(get_or_404(db, ProductionRecord, record_id))

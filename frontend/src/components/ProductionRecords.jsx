@@ -86,6 +86,7 @@ export function ProductionRecordsTab({ products }) {
   const [form, setForm] = useState({})
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [recalcBusy, setRecalcBusy] = useState(false)
 
   const load = () => {
     setLoading(true)
@@ -155,6 +156,27 @@ export function ProductionRecordsTab({ products }) {
         load()
       })
       .catch((e) => alert('Retry failed: ' + (e.response?.data?.detail || e.message)))
+  }
+
+  const recalculateTareMissing = async () => {
+    if (recalcBusy) return
+    setRecalcBusy(true)
+    try {
+      const preview = await api.post('/production/records/recalculate-tare-missing', null, { params: { dry_run: true } })
+      const count = preview.data?.eligible_count || 0
+      if (!count) {
+        alert('No eligible Tare Missing records found.')
+        return
+      }
+      if (!window.confirm(`Recalculate ${count} Tare Missing record(s)? Existing tare settings will be used and inventory posted exactly once.`)) return
+      const res = await api.post('/production/records/recalculate-tare-missing', null, { params: { dry_run: false } })
+      alert(`Recalculated ${res.data?.updated_count || 0} record(s).`)
+      load()
+    } catch (e) {
+      alert('Recalculate failed: ' + (e.response?.data?.detail || e.message))
+    } finally {
+      setRecalcBusy(false)
+    }
   }
 
   const removeRecord = (r) => {
@@ -243,6 +265,7 @@ export function ProductionRecordsTab({ products }) {
       <Card title="Box-wise Production Records" subtitle="Permanent packing records from weighing machine, simulation, or manual entry"
         actions={
           <div className="flex items-center gap-2 flex-wrap">
+            {canManage && <button onClick={recalculateTareMissing} disabled={recalcBusy} className="btn btn-secondary"><RefreshCw size={15} /> {recalcBusy ? 'Checking…' : 'Recalc Tare Missing'}</button>}
             <button onClick={() => downloadFile(`/production/records/report/csv${buildQuery(filters)}`, 'production_records.csv')} className="btn btn-secondary"><Download size={15} /> Export CSV</button>
             <button onClick={load} className="btn btn-secondary"><RefreshCw size={15} /> Refresh</button>
             {canWrite && <button onClick={openNew} className="btn btn-primary"><Plus size={15} /> New Record</button>}

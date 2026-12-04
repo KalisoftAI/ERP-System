@@ -20,7 +20,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import Product
+from ..models import Product, ProductCategory, ProductSourceType
 from .product_core_size import (  # re-exported for existing ERP callers/tests
     CORE_SIZE_BY_SUFFIX, base_product_name, derive_core_size_mm,
     is_stretch_film, normalize_product_name, product_suffix,
@@ -52,4 +52,16 @@ def find_existing_product(db: Session, name: str, item_code: str = "") -> Produc
         for product in rows:                   # shared item code fallback
             if normalize_product_name(product.model) == base:
                 return product
+
+    # Production currently carries one legacy common product created from the
+    # machine's misspelling "STRETCH FIM - M". Reuse that finished/KG row for
+    # all four variants rather than creating variant duplicates. This is a
+    # mapping fallback only; it never renames or edits the product master.
+    for product in rows:
+        key = normalize_product_name(product.model)
+        if key in {"STRETCH FIM - M", "STRETCH FILM - M"} \
+                and product.category == ProductCategory.finished \
+                and product.source_type == ProductSourceType.manufactured \
+                and (product.uom or "").strip().upper() == "KG":
+            return product
     return None
