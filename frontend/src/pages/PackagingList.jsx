@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Plus, Pencil, X, Trash2, Copy, Share2, Printer, Search, Image, Package } from 'lucide-react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, Pencil, X, Trash2, Copy, Share2, Printer, Search, Image, Package, ScanLine, Camera } from 'lucide-react'
 import html2canvas from 'html2canvas'
 import api from '../lib/api'
-import { sortPackagingLines } from '../lib/packaging'
+import {
+  sortPackagingLines, calcNet, round6, parseScannedWeight, addScannedWeight,
+} from '../lib/packaging'
 import { PageHeader, Card, Modal, Loading, Empty, SearchSelect } from '../components/ui'
 import Table from '../components/Table'
+// Camera decoding is a heavy dependency: load it only when the scanner opens.
+const BarcodeScanner = lazy(() => import('../components/BarcodeScanner'))
 const today = () => new Date().toISOString().slice(0, 10)
 // Weights are stored as entered; only the on-screen rendering is padded to 3 decimals.
 const fmtWt = (v) => {
@@ -12,10 +16,6 @@ const fmtWt = (v) => {
   if (v === '' || v == null || Number.isNaN(n)) return '—'
   return n.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 3 })
 }
-
-// Net WT = Gross WT - Less, kept at full float precision (no early rounding).
-const round6 = (n) => Number(Number(n || 0).toFixed(6))
-const calcNet = (gross, less) => round6((Number(gross) || 0) - (Number(less) || 0))
 
 const emptyLine = () => ({ sr_no: 1, gross_wt: '', less: '', net_wt: 0, lessTouched: false })
 
@@ -105,6 +105,11 @@ export default function PackagingList() {
   const [showDelete, setShowDelete] = useState(null)
   const [success, setSuccess] = useState('')
 
+  // Direct barcode -> Gross WT scanning (see lib/packaging.js + components/BarcodeScanner.jsx)
+  const [scannerOpen, setScannerOpen] = useState(false)
+  const [scanFeedback, setScanFeedback] = useState(null) // { type, text }
+  const [scanCount, setScanCount] = useState(0)
+
   // Draft restore/persistence (see DRAFT_KEY above)
   const [draftSavedAt, setDraftSavedAt] = useState(null)
 
@@ -116,6 +121,42 @@ export default function PackagingList() {
   const pendingFocusRef = useRef(null)
 
   const flash = (text) => { setSuccess(text); setTimeout(() => setSuccess(''), 6000) }
+
+  // Close/reset the scanner with the create/edit form.
+  useEffect(() => {
+    if (showForm) return
+    setScannerOpen(false)
+    setScanFeedback(null)
+    setScanCount(0)
+  }, [showForm])
+
+  /**
+   * Handle one decoded barcode. The decoded text IS the Gross WT (e.g.
+   * "31.700"); no ProductionRecord lookup and no weighing/production DB
+   * query is made. Default Less is applied once and Net WT uses the existing
+   * Gross - Less formula. Returns { ok, message } for immediate feedback.
+   */
+  const handleScanText = (raw) => {
+    const parsed = parseScannedWeight(raw)
+    if (!parsed.ok) {
+      setScanFeedback({ type: 'error', text: parsed.error })
+      return { ok: false, message: parsed.error }
+    }
+    const gross = parsed.value
+    const def = form.less_default === '' || form.less_default == null ? '' : String(form.less_default)
+    const net = calcNet(gross, def)
+    if (net < 0) {
+      const msg = `Gross ${parsed.text} is smaller than Default Less ${fmtWt(def)} — Net WT would be negative.`
+      setScanFeedback({ type: 'error', text: msg })
+      return { ok: false, message: msg }
+    }
+    setForm((f) => ({ ...f, lines: addScannedWeight(f.lines, gross, f.less_default) }))
+    setScanCount((n) => n + 1)
+    const msg = `Added box: Gross ${parsed.text} kg · Less ${fmtWt(def)} · Net ${fmtWt(net)} kg`
+    setScanFeedback({ type: 'success', text: msg })
+    flash(msg)
+    return { ok: true, message: msg }
+  }
 
   const customerOptions = useMemo(
     () => customers.map((c) => ({ id: c.id, label: c.name })).sort((a, b) => a.label.localeCompare(b.label)),
@@ -817,6 +858,52 @@ const setDefaultLess = (value) => {
         {boxCountError && <p className="text-red-500 text-xs mb-2">{boxCountError}</p>}
         {errors.lines && <p className="text-red-500 text-xs mb-2">{errors.lines}</p>}
 
+        {/* Direct barcode -> Gross WT. The sticker decodes straight to the weight. */}
+        <div className="mb-3 rounded-xl border border-blue-200 bg-blue-50/60 p-3 sm:p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <ScanLine size={16} className="text-blue-700" /> Scan sticker barcode
+              </h4>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
+                The printed sticker barcode decodes directly to the Gross WT (e.g. 31.700). One sticker = one box. No lookup.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setScannerOpen((v) => !v)}
+              className={`btn min-h-[46px] w-full px-5 text-sm sm:w-auto sm:text-base ${scannerOpen ? 'btn-secondary' : 'btn-primary'}`}
+            >
+              {scannerOpen ? <><X size={18} /> Close Scanner</> : <><Camera size={18} /> Scan Barcode</>}
+            </button>
+          </div>
+
+          {scanCount > 0 && (
+            <p className="mt-2 text-xs font-medium text-slate-600">
+              {scanCount} sticker{scanCount === 1 ? '' : 's'} scanned in this session
+            </p>
+          )}
+
+          {scanFeedback && (
+            <div className={`mt-2 flex items-start gap-2 rounded-lg p-2.5 text-sm font-medium ${
+              scanFeedback.type === 'error'
+                ? 'border border-red-200 bg-red-50 text-red-700'
+                : 'border border-green-200 bg-green-50 text-green-700'
+            }`}>
+              {scanFeedback.type === 'error' ? <X size={15} className="mt-0.5 shrink-0" /> : <ScanLine size={15} className="mt-0.5 shrink-0" />}
+              <span>{scanFeedback.text}</span>
+            </div>
+          )}
+
+          {scannerOpen && (
+            <div className="mt-3">
+              <Suspense fallback={<div className="rounded-lg bg-white p-4 text-center text-sm text-slate-500">Loading camera scanner…</div>}>
+                <BarcodeScanner onScan={handleScanText} onClose={() => setScannerOpen(false)} />
+              </Suspense>
+            </div>
+          )}
+        </div>
+
         <div className="overflow-x-auto border rounded-lg">
           <table className="w-full text-sm">
             <thead className="bg-gray-50">
@@ -825,7 +912,7 @@ const setDefaultLess = (value) => {
                 <th className="text-right px-3 py-2 font-medium text-slate-600">Gross WT</th>
                 <th className="text-right px-3 py-2 font-medium text-slate-600">Less</th>
                 <th className="text-right px-3 py-2 font-medium text-slate-600">Net WT</th>
-                <th className="px-3 py-2 w-10"></th>
+                <th className="px-3 py-2 w-20 text-right font-medium text-slate-600">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -842,7 +929,7 @@ const setDefaultLess = (value) => {
                       onChange={(e) => updateLine(i, 'gross_wt', e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
                       placeholder="Gross"
-                      className={`input w-full text-right font-medium ${errors[`line_${i}_gross`] ? 'border-red-300' : ''}`}
+                      className={`input w-full min-w-[88px] py-2 text-right text-base font-medium sm:text-sm ${errors[`line_${i}_gross`] ? 'border-red-300' : ''}`}
                     />
                   </td>
                   <td className="px-3 py-2">
@@ -855,14 +942,34 @@ const setDefaultLess = (value) => {
                       onChange={(e) => updateLine(i, 'less', e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
                       title={l.lessTouched ? 'Custom less — will not change with Default Less' : 'Follows Default Less'}
-                      className={`input w-full text-right ${l.lessTouched ? 'text-amber-700 bg-amber-50/40' : 'text-slate-600'} ${errors[`line_${i}_less`] ? 'border-red-300' : ''}`}
+                      className={`input w-full min-w-[88px] py-2 text-right text-base sm:text-sm ${l.lessTouched ? 'text-amber-700 bg-amber-50/40' : 'text-slate-600'} ${errors[`line_${i}_less`] ? 'border-red-300' : ''}`}
                     />
                   </td>
                   <td className="px-3 py-2 text-right font-semibold">{fmtWt(l.net_wt)}</td>
-                  <td className="px-3 py-2 text-right">
-                    <button type="button" onClick={() => removeLine(i)} title="Remove box" className="text-slate-400 hover:text-red-500">
-                      <X size={16} />
-                    </button>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center justify-end gap-1">
+                      {l.source === 'scan' && (
+                        <span title="Added by barcode scan" className="inline-flex items-center rounded bg-blue-50 px-1.5 py-1 text-blue-600">
+                          <ScanLine size={13} />
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => focusGross(i)}
+                        title="Edit box"
+                        className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-600"
+                      >
+                        <Pencil size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeLine(i)}
+                        title="Remove box"
+                        className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-500"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -878,6 +985,9 @@ const setDefaultLess = (value) => {
             </tfoot>
           </table>
         </div>
+        <p className="mt-2 text-xs text-slate-500">
+          Scanned boxes land here as Gross WT. Every row can still be edited or removed by hand — manual weight entry remains the fallback.
+        </p>
       </Modal>
 
       {/* Duplicate warning modal */}
