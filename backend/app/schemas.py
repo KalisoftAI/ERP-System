@@ -1487,18 +1487,27 @@ class TareWeightSettingIn(BaseModel):
     tare_weight: float = Field(gt=0)
     uom: str = Field(default="kg", max_length=20)
     notes: str = ""
+    grade_type: Literal["HAND", "MACHINE"] = "HAND"
+    category: Literal["REGULAR", "PRINTING", "MAXION", "SP"] = "REGULAR"
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    is_active: bool = True
 
     @field_validator("size", mode="before")
     @classmethod
     def _strip_size(cls, v):
         return " ".join(str(v or "").split()).strip()
 
-    @field_validator("core_size_mm", mode="before")
+    @field_validator("core_size_mm", "film_width_mm", mode="before")
     @classmethod
     def _blank_core_to_none(cls, v):
         if v is None or v == "":
             return None
         return v
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        return str(v or "").strip().upper()
 
 
 class TareWeightSettingUpdate(BaseModel):
@@ -1508,13 +1517,23 @@ class TareWeightSettingUpdate(BaseModel):
     uom: Optional[str] = Field(default=None, max_length=20)
     is_active: Optional[bool] = None
     notes: Optional[str] = None
+    grade_type: Optional[Literal["HAND", "MACHINE"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
 
-    @field_validator("core_size_mm", mode="before")
+    @field_validator("core_size_mm", "film_width_mm", mode="before")
     @classmethod
     def _blank_core_to_none(cls, v):
         if v is None or v == "":
             return None
         return v
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
 
 
 class WeighingTransactionIn(BaseModel):
@@ -1602,6 +1621,55 @@ class MachineConfigIn(BaseModel):
     def _upper_type(cls, v):
         return str(v or "NONE").strip().upper()
 
+
+class ProductionRecordUpdate(BaseModel):
+    """Safe editable fields for an existing box-wise production record.
+
+    Net Weight / inventory changes are applied by the backend with reversal and
+    exactly-once reposting; callers never post stock directly.
+    """
+
+    product_name: Optional[str] = Field(default=None, max_length=500)
+    machine_plu_name: Optional[str] = Field(default=None, max_length=500)
+    size: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
+    grade: Optional[str] = Field(default=None, max_length=60)
+    grade_type: Optional[Literal["HAND", "MACHINE", "UNKNOWN"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    micron: Optional[str] = Field(default=None, max_length=30)
+    production_date: Optional[date] = None
+    box_number: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    barcode: Optional[str] = Field(default=None, max_length=160)
+    gross_weight: Optional[float] = Field(default=None, gt=0)
+    tare_weight: Optional[float] = Field(default=None, ge=0)
+    remark: Optional[str] = None
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
+
+
+class ManualTareIn(BaseModel):
+    """Operator-supplied tare for a Tare Missing record."""
+
+    tare_weight: float = Field(gt=0)
+    save_for_future: bool = False
+    notes: str = ""
+    grade_type: Optional[Literal["HAND", "MACHINE"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
 
 class BridgeHeartbeatQueueIn(BaseModel):
     """Queue counters exactly as reported by the Bridge's SQLite store."""

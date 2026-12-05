@@ -42,10 +42,13 @@ def _product(db, model, *, uom="KG"):
     return p
 
 
-def _tare(db, size, core, value):
+def _tare(db, size, core, value, *, grade_type="HAND", category="REGULAR"):
+    width, detected_category, _ = ws.parse_sticker_size(size)
     s = TareWeightSetting(
         size=size, core_size_mm=core, tare_weight=value, uom="kg",
         is_active=True, notes="", created_by="test", updated_by="test",
+        grade_type=grade_type, category=category or detected_category,
+        film_width_mm=width,
     )
     db.add(s)
     db.flush()
@@ -123,12 +126,14 @@ def test_case_b_xl_variant_tare_and_net():
 
 def _historical_record(db, *, size, gross, uid, raw_product):
     product = _product(db, "STRETCH FIM - M")
+    width, category, display_size = ws.parse_sticker_size(size)
     txn = WeighingTransaction(
         transaction_uid=uid, machine_id="office-pc-bs44",
         source=ws.SOURCE_MACHINE, box_number="1",
         raw_payload=(
-            '{"product": "' + raw_product + '", "size": "' + size + '", '
-            '"gross_weight": ' + str(gross) + ', "box_number": "1"}'
+            '{"product": "' + raw_product + '", "size": "' + display_size + '", '
+            '"gross_weight": ' + str(gross) + ', "box_number": "1", '
+            '"grade": "hg"}'
         ),
         status=ws.TXN_PROCESSED,
     )
@@ -136,8 +141,11 @@ def _historical_record(db, *, size, gross, uid, raw_product):
     db.flush()
     rec = ProductionRecord(
         box_number="1", product_id=product.id,
-        product_name=raw_product, size=size, core_size_mm=None,
-        grade="hg", micron="23", production_date=date(2026, 12, 4),
+        product_name=raw_product, machine_plu_name=raw_product,
+        size=display_size, core_size_mm=None,
+        grade="hg", grade_type="HAND", category=category,
+        film_width_mm=width, micron="23",
+        production_date=date(2026, 12, 4),
         gross_weight=gross, tare_weight=None, net_weight=None,
         inventory_sync_status=ws.SYNC_PENDING,
         inventory_sync_error="No tare weight configured",
@@ -156,11 +164,12 @@ def test_case_c_historical_recalculation_is_idempotent():
     rec = _historical_record(db, size="300", gross=29.8,
                              uid="hist-1", raw_product="STRETCH FIM - M")
 
-    preview = ws.recalculate_tare_missing(db, dry_run=True)
+    scope = {"eligible_ids": [rec.id], "manual_review_ids": []}
+    preview = ws.recalculate_tare_missing(db, dry_run=True, scope=scope)
     assert preview["eligible_ids"] == [rec.id]
     assert preview["eligible_count"] == 1
 
-    result = ws.recalculate_tare_missing(db, dry_run=False)
+    result = ws.recalculate_tare_missing(db, dry_run=False, scope=scope)
     assert result["updated_count"] == 1
     updated = result["updated"][0]
     assert updated["core_size_mm"] == 8
@@ -190,14 +199,15 @@ def test_case_c_historical_recalculation_is_idempotent():
 
 def test_case_d_missing_tare_stays_pending():
     db = _session()
-    _historical_record(db, size="999", gross=20.0,
-                       uid="hist-missing", raw_product="STRETCH FIM - M")
+    rec = _historical_record(db, size="999", gross=20.0,
+                             uid="hist-missing", raw_product="STRETCH FIM - M")
 
-    result = ws.recalculate_tare_missing(db, dry_run=False)
+    result = ws.recalculate_tare_missing(
+        db, dry_run=False,
+        scope={"eligible_ids": [rec.id], "manual_review_ids": []})
     assert result["updated_count"] == 0
     assert result["eligible_count"] == 0
 
-    rec = db.scalars(select(ProductionRecord)).one()
     assert rec.tare_weight is None
     assert rec.net_weight is None
     assert rec.inventory_sync_status == ws.SYNC_PENDING

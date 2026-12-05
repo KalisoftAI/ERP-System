@@ -10,7 +10,7 @@ from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger, Boolean, Date, DateTime, Enum, Float, ForeignKey, Index,
-    Integer, Numeric, String, Text, UniqueConstraint, event,
+    Integer, Numeric, String, Text, UniqueConstraint, event, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -1289,6 +1289,12 @@ class TareWeightSetting(Base):
     __table_args__ = (
         UniqueConstraint("size", "core_size_mm",
                          name="uq_tare_weight_settings_size_core"),
+        Index(
+            "uq_tare_weight_settings_effective_active",
+            "grade_type", "category", "film_width_mm", "core_size_mm",
+            unique=True,
+            postgresql_where=text("is_active = true AND film_width_mm IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1298,6 +1304,13 @@ class TareWeightSetting(Base):
     uom: Mapped[str] = mapped_column(String(20), default="kg")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Effective tare key. ``size`` keeps the original printed/config text for
+    # audit. ``film_width_mm`` is the normalized numeric film width used for
+    # category-aware lookup. Existing rows are backfilled as HAND / REGULAR by
+    # the additive migration; no existing tare value is changed.
+    grade_type: Mapped[str] = mapped_column(String(20), default="HAND", index=True)
+    category: Mapped[str] = mapped_column(String(30), default="REGULAR", index=True)
+    film_width_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     created_by: Mapped[str] = mapped_column(String(160), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_by: Mapped[str] = mapped_column(String(160), default="")
@@ -1423,12 +1436,21 @@ class ProductionRecord(Base):
     barcode: Mapped[str | None] = mapped_column(String(160), unique=True, nullable=True, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     product_name: Mapped[str] = mapped_column(String(500), default="")
+    # Exact PLU printed on the sticker. This is authoritative for operator
+    # displays/exports; Product Master model is kept only as a fallback.
+    machine_plu_name: Mapped[str] = mapped_column(String(500), default="")
     size: Mapped[str] = mapped_column(String(60), default="", index=True)
     # Core size used for the tare lookup at capture time (S=6, M=8, L=10,
     # XL=12 mm). Stored so Retry Sync reuses the SAME key and can never pick up
     # a different core's tare. NULL = legacy/manual record without core info.
     core_size_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     grade: Mapped[str] = mapped_column(String(60), default="")
+    # HAND / MACHINE / UNKNOWN. UNKNOWN never silently uses a Hand Grade tare.
+    grade_type: Mapped[str] = mapped_column(String(20), default="", index=True)
+    # REGULAR / PRINTING / MAXION / SP.
+    category: Mapped[str] = mapped_column(String(30), default="", index=True)
+    # Numeric film width extracted from the original sticker size text.
+    film_width_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     micron: Mapped[str] = mapped_column(String(30), default="")
     production_date: Mapped[date] = mapped_column(Date, index=True, default=date.today)
     # Mirrors the anchored weighing instant from WeighingTransaction. Stored on
@@ -1441,6 +1463,8 @@ class ProductionRecord(Base):
     tare_weight_setting_id: Mapped[int | None] = mapped_column(
         ForeignKey("tare_weight_settings.id"), nullable=True
     )
+    # SETTING / MANUAL / LEGACY. Empty means the tare came from an older path.
+    tare_source: Mapped[str] = mapped_column(String(20), default="")
     net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
     remark: Mapped[str] = mapped_column(Text, default="")
     machine_transaction_id: Mapped[int | None] = mapped_column(

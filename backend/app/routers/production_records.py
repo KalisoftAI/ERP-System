@@ -37,7 +37,8 @@ from ..models import (
     WeighingTransaction,
 )
 from ..schemas import (
-    BridgeHeartbeatIn, MachineConfigIn, TareWeightSettingIn,
+    BridgeHeartbeatIn, MachineConfigIn, ManualTareIn,
+    ProductionRecordUpdate, TareWeightSettingIn,
     TareWeightSettingUpdate, WeighingTransactionIn,
 )
 from ..services import machine_integration as mi
@@ -105,9 +106,14 @@ def _raw_payload_product_name(txn: WeighingTransaction | None) -> str | None:
 
 
 def _display_product_name(r: ProductionRecord) -> str:
-    """Operator-facing product name: original PLU first, then stored fallback."""
+    """Operator-facing product name: exact sticker PLU first.
+
+    Product Master model is only a fallback and must never override a
+    transaction-specific variant name.
+    """
     return (
-        _raw_payload_product_name(r.transaction)
+        (r.machine_plu_name or "").strip()
+        or _raw_payload_product_name(r.transaction)
         or r.product_name
         or (r.product.model if r.product else "")
         or ""
@@ -125,12 +131,16 @@ def _serialize_record(r: ProductionRecord) -> dict:
         "product": {"id": p.id, "model": p.model, "item_code": p.item_code,
                     "uom": p.uom} if p else None,
         "product_name": _display_product_name(r),
+        "machine_plu_name": r.machine_plu_name or _display_product_name(r),
         "size": r.size, "core_size_mm": r.core_size_mm,
-        "grade": r.grade, "micron": r.micron,
+        "grade": r.grade, "grade_type": r.grade_type,
+        "category": r.category, "film_width_mm": r.film_width_mm,
+        "micron": r.micron,
         "production_date": r.production_date,
         **_weighing_fields(r.weighed_at, r.weighed_at_source or ""),
         "gross_weight": r.gross_weight,
         "tare_weight": r.tare_weight,
+        "tare_source": r.tare_source or "",
         "net_weight": r.net_weight,
         "record_status": "READY" if r.net_weight is not None else "TARE_MISSING",
         "remark": r.remark,
@@ -164,6 +174,9 @@ def _serialize_txn(t: WeighingTransaction) -> dict:
         "production_record_id": t.production_record_id,
         "received_at": t.received_at,
         "processed_at": t.processed_at,
+        # Original machine payload (read-only) so a failed transaction can be
+        # inspected/retried from the UI without a second DB lookup.
+        "raw_payload": t.raw_payload or "",
     }
 
 
@@ -172,13 +185,16 @@ def _serialize_setting(s: TareWeightSetting) -> dict:
         "id": s.id, "size": s.size, "core_size_mm": s.core_size_mm,
         "tare_weight": s.tare_weight, "uom": s.uom,
         "is_active": s.is_active, "notes": s.notes or "",
+        "grade_type": s.grade_type or "HAND",
+        "category": s.category or "REGULAR",
+        "film_width_mm": s.film_width_mm,
         "created_by": s.created_by or "", "updated_by": s.updated_by or "",
         "created_at": s.created_at, "updated_at": s.updated_at,
     }
 
 
 def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
-                   sync_status, record_status):
+                   sync_status, record_status, category="", grade_type="", variant=""):
     if search:
         like = f"%{search}%"
         stmt = stmt.outerjoin(
@@ -189,6 +205,9 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
             ProductionRecord.box_number.ilike(like),
             ProductionRecord.barcode.ilike(like),
             ProductionRecord.product_name.ilike(like),
+            ProductionRecord.machine_plu_name.ilike(like),
+            ProductionRecord.category.ilike(like),
+            ProductionRecord.grade_type.ilike(like),
             ProductionRecord.remark.ilike(like),
             WeighingTransaction.raw_payload.ilike(like),
         ))
@@ -199,6 +218,13 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
                           == ws.normalize_size(size))
     if grade:
         stmt = stmt.where(ProductionRecord.grade.ilike(f"%{grade}%"))
+    if category:
+        stmt = stmt.where(ProductionRecord.category == category.upper())
+    if grade_type:
+        stmt = stmt.where(ProductionRecord.grade_type == grade_type.upper())
+    if variant:
+        stmt = stmt.where(ProductionRecord.machine_plu_name.ilike(
+            f"%STRETCH FILM - {variant.upper()}%"))
     if date_from:
         stmt = stmt.where(ProductionRecord.production_date >= date.fromisoformat(date_from))
     if date_to:
@@ -219,7 +245,9 @@ def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
 def list_tare_settings(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
     rows = db.scalars(
         select(TareWeightSetting).order_by(
-            TareWeightSetting.size, TareWeightSetting.core_size_mm)
+            TareWeightSetting.grade_type, TareWeightSetting.category,
+            TareWeightSetting.film_width_mm, TareWeightSetting.core_size_mm,
+            TareWeightSetting.size, TareWeightSetting.id)
     ).all()
     return {"items": [_serialize_setting(s) for s in rows], "total": len(rows)}
 
@@ -228,26 +256,46 @@ def list_tare_settings(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
 def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depends(get_db)],
                         user: ManagerOrAdmin):
     core = ws.normalize_core_size(body.core_size_mm)
-    if ws.tare_setting_exists(db, body.size, core):
+    width, _detected_category, original_size = ws.parse_sticker_size(body.size)
+    effective_width = body.film_width_mm or width
+    if body.category == "PRINTING":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Printing (PRK) uses the Regular Hand Grade setting; do not create a duplicate PRK setting.",
+        )
+    if effective_width is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Film Size must start with a numeric width, e.g. 500 or 500 PRK.",
+        )
+    if ws.tare_setting_exists(
+        db, original_size, core, grade_type=body.grade_type, category=body.category
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(f"A tare weight for size '{body.size}' / core {core:g} mm already exists"
-                    if core is not None else
-                    f"A tare weight for size '{body.size}' (no core) already exists"),
+            detail=(
+                f"An active tare already exists for {body.grade_type}/"
+                f"{body.category}/{effective_width}mm/core {core}"
+            ),
         )
     s = TareWeightSetting(
-        size=" ".join(body.size.split()).strip(),
+        size=original_size,
         core_size_mm=core,
         tare_weight=body.tare_weight, uom=body.uom or "kg",
-        notes=body.notes or "", created_by=user.full_name or user.username,
+        is_active=body.is_active,
+        notes=body.notes or "",
+        grade_type=body.grade_type,
+        category=body.category,
+        film_width_mm=effective_width,
+        created_by=user.full_name or user.username,
         updated_by=user.full_name or user.username,
     )
     db.add(s)
     db.commit()
     db.refresh(s)
     write_audit(db, user, "CREATE", "tare_weight_settings", s.id,
-                f"Tare weight {s.tare_weight:g} {s.uom} for size {s.size}"
-                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""))
+                f"Tare weight {s.tare_weight:g} {s.uom} for {s.grade_type}/"
+                f"{s.category}/{s.film_width_mm}mm/core {s.core_size_mm}")
     return _serialize_setting(s)
 
 
@@ -263,13 +311,34 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
         ws.normalize_core_size(data["core_size_mm"])
         if data.get("core_size_mm") is not None else ws.normalize_core_size(s.core_size_mm)
     )
-    if ws.tare_setting_exists(db, effective_size, effective_core, exclude_id=s.id):
+    effective_grade = (data.get("grade_type") or s.grade_type or "HAND").upper()
+    effective_category = (data.get("category") or s.category or "REGULAR").upper()
+    width, _detected_category, original_size = ws.parse_sticker_size(effective_size)
+    effective_width = data.get("film_width_mm") or width or s.film_width_mm
+    if effective_category == "PRINTING":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Printing (PRK) uses the Regular Hand Grade setting; do not create a duplicate PRK setting.",
+        )
+    if effective_width is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Film Size must start with a numeric width.",
+        )
+    if ws.tare_setting_exists(
+        db, original_size, effective_core, exclude_id=s.id,
+        grade_type=effective_grade, category=effective_category,
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(f"A tare weight for size '{effective_size}' / core {effective_core:g} mm "
-                    "already exists" if effective_core is not None else
-                    f"A tare weight for size '{effective_size}' (no core) already exists"),
+            detail=(
+                f"An active tare already exists for {effective_grade}/"
+                f"{effective_category}/{effective_width}mm/core {effective_core}"
+            ),
         )
+    data["grade_type"] = effective_grade
+    data["category"] = effective_category
+    data["film_width_mm"] = effective_width
     for key, value in data.items():
         if value is not None and hasattr(s, key):
             setattr(s, key, " ".join(value.split()).strip() if key == "size" else value)
@@ -277,8 +346,8 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
     db.commit()
     db.refresh(s)
     write_audit(db, user, "UPDATE", "tare_weight_settings", s.id,
-                f"Updated tare weight for size {s.size}"
-                + (f" / core {s.core_size_mm:g} mm" if s.core_size_mm is not None else ""),
+                f"Updated tare weight for {s.grade_type}/{s.category}/"
+                f"{s.film_width_mm}mm/core {s.core_size_mm}",
                 changes=data)
     return _serialize_setting(s)
 
@@ -706,6 +775,42 @@ def list_machine_transactions(
             "total": total, "page": page, "page_size": page_size}
 
 
+# NOTE: the static /retry-failed route is declared BEFORE the parametrised
+# /{transaction_id}/retry route so it can never be swallowed by the int param.
+@router.post("/machine/transactions/retry-failed", response_model=dict)
+def retry_failed_transactions_endpoint(
+    db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin,
+    dry_run: bool = Query(True, description="Preview eligible failed transactions without retrying"),
+):
+    """Dry-run / retry the verified failed-transaction scope (manager/admin)."""
+    try:
+        result = ws.retry_failed_transactions(db, dry_run=dry_run)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not dry_run:
+        write_audit(db, user, "UPDATE", "weighing_transactions", None,
+                    f"Retry failed transactions (scope={result.get('scope_count', 0)}, "
+                    f"eligible={result.get('eligible_count', 0)})")
+    return result
+
+
+@router.post("/machine/transactions/{transaction_id}/retry", response_model=dict)
+def retry_failed_transaction_endpoint(
+    transaction_id: int, db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin,
+    dry_run: bool = Query(True, description="Preview a failed transaction without retrying"),
+):
+    """Dry-run / retry a single FAILED transaction using its original row/UID."""
+    try:
+        result = ws.retry_failed_transaction(db, transaction_id, dry_run=dry_run)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not dry_run:
+        write_audit(db, user, "UPDATE", "weighing_transactions", transaction_id,
+                    f"Retry failed transaction {transaction_id} "
+                    f"(eligible={result.get('eligible', False)})")
+    return result
+
+
 @router.post("/machine/simulate", response_model=dict)
 def simulate_machine_transaction(
     db: Annotated[Session, Depends(get_db)], user: AllStaff,
@@ -752,24 +857,58 @@ def records_summary(
     db: Annotated[Session, Depends(get_db)], _: CurrentUser,
     search: str = "", product_id: int | None = None, size: str = "", grade: str = "",
     date_from: str = "", date_to: str = "", sync_status: str = "", record_status: str = "",
+    category: str = "", grade_type: str = "", variant: str = "",
 ):
-    """Totals for the current filter set (box-wise report header)."""
+    """Totals for the current filter set (box-wise report header).
+
+    The flat totals cover every filtered row. ``ready`` / ``tare_missing`` split
+    that population into rows with a computed net weight and rows still missing
+    a tare/net. See ``note`` for why Gross - Tare need not equal Net.
+    """
     stmt = _apply_filters(
         select(ProductionRecord),
         search=search, product_id=product_id, size=size, grade=grade,
         date_from=date_from, date_to=date_to, sync_status=sync_status,
-        record_status=record_status,
+        record_status=record_status, category=category, grade_type=grade_type,
+        variant=variant,
     )
     rows = db.scalars(stmt).all()
+
+    def _totals(subset) -> dict:
+        return {
+            "total_boxes": len(subset),
+            "total_gross_weight": round(sum(float(r.gross_weight or 0) for r in subset), 3),
+            "total_tare_weight": round(sum(float(r.tare_weight or 0) for r in subset), 3),
+            "total_net_weight": round(sum(float(r.net_weight or 0) for r in subset), 3),
+        }
+
+    ready_rows = [r for r in rows if r.net_weight is not None]
+    missing_rows = [r for r in rows if r.net_weight is None]
+    # Tare Missing rows carry a real Gross but their tare/net columns are NULL,
+    # so per the report contract their Tare and Net are reported as 0.
+    missing_totals = _totals(missing_rows)
+    missing_totals["total_tare_weight"] = 0
+    missing_totals["total_net_weight"] = 0
+
     return {
         "total_boxes": len(rows),
         "total_gross_weight": round(sum(float(r.gross_weight or 0) for r in rows), 3),
         "total_tare_weight": round(sum(float(r.tare_weight or 0) for r in rows), 3),
         "total_net_weight": round(sum(float(r.net_weight or 0) for r in rows), 3),
-        "tare_missing": sum(1 for r in rows if r.net_weight is None),
+        "tare_missing": missing_totals,
+        # Backward-compatible scalar count (the breakdown's total_boxes). The
+        # `tare_missing` key is preserved; its value is now the breakdown dict.
+        "tare_missing_count": len(missing_rows),
         "synced": sum(1 for r in rows if r.inventory_sync_status == ws.SYNC_SYNCED),
         "sync_pending": sum(1 for r in rows if r.inventory_sync_status == ws.SYNC_PENDING),
         "sync_failed": sum(1 for r in rows if r.inventory_sync_status == ws.SYNC_FAILED),
+        "ready": _totals(ready_rows),
+        "note": (
+            "Gross includes Tare Missing rows (their Gross is a real weight), "
+            "while Tare and Net totals exclude NULL tare/net values. Therefore "
+            "Gross - Tare may not equal Net; use the ready / tare_missing "
+            "breakdown to reconcile the two populations."
+        ),
     }
 
 
@@ -777,34 +916,56 @@ def records_summary(
 def records_size_summary(
     db: Annotated[Session, Depends(get_db)], _: CurrentUser,
     product_id: int | None = None, date_from: str = "", date_to: str = "",
+    category: str = "", grade_type: str = "", variant: str = "",
 ):
     """Size-wise production summary: Size, Total Boxes, Total Gross / Tare /
-    Net Weight."""
-    q = select(
-        ProductionRecord.size.label("size"),
-        func.count().label("boxes"),
-        func.coalesce(func.sum(ProductionRecord.gross_weight), 0).label("gross"),
-        func.coalesce(func.sum(ProductionRecord.tare_weight), 0).label("tare"),
-        func.coalesce(func.sum(ProductionRecord.net_weight), 0).label("net"),
+    Net Weight. Respects the same filters as the records list.
+
+    Groups by the resolved film width (``film_width_mm``) when available, else
+    falls back to the raw sticker size text.
+    """
+    stmt = _apply_filters(
+        select(ProductionRecord),
+        search="", product_id=product_id, size="", grade="",
+        date_from=date_from, date_to=date_to, sync_status="", record_status="",
+        category=category, grade_type=grade_type, variant=variant,
     )
-    if product_id:
-        q = q.where(ProductionRecord.product_id == product_id)
-    if date_from:
-        q = q.where(ProductionRecord.production_date >= date.fromisoformat(date_from))
-    if date_to:
-        q = q.where(ProductionRecord.production_date <= date.fromisoformat(date_to))
-    q = (q.group_by(func.lower(ProductionRecord.size), ProductionRecord.size)
-         .order_by(ProductionRecord.size))
-    items = [
-        {
-            "size": r.size or "(no size)",
-            "total_boxes": int(r.boxes),
-            "total_gross_weight": round(float(r.gross or 0), 3),
-            "total_tare_weight": round(float(r.tare or 0), 3),
-            "total_net_weight": round(float(r.net or 0), 3),
-        }
-        for r in db.execute(q).all()
-    ]
+    rows = db.scalars(stmt).all()
+
+    buckets: dict[str, dict] = {}
+    for r in rows:
+        # Prefer the derived film width; otherwise keep the original size text.
+        key = (str(r.film_width_mm) if r.film_width_mm is not None
+               else (r.size or "(no size)"))
+        b = buckets.setdefault(key, {
+            "size": key, "total_boxes": 0, "total_gross_weight": 0.0,
+            "total_tare_weight": 0.0, "total_net_weight": 0.0, "tare_missing": 0,
+        })
+        b["total_boxes"] += 1
+        b["total_gross_weight"] += float(r.gross_weight or 0)
+        b["total_tare_weight"] += float(r.tare_weight or 0)
+        b["total_net_weight"] += float(r.net_weight or 0)
+        if r.net_weight is None:
+            b["tare_missing"] += 1
+
+    def _order_key(label: str):
+        # Numeric film widths first (in numeric order), then raw size text.
+        try:
+            return (0, float(label))
+        except (TypeError, ValueError):
+            return (1, str(label).lower())
+
+    items = []
+    for key in sorted(buckets, key=_order_key):
+        b = buckets[key]
+        items.append({
+            "size": b["size"],
+            "total_boxes": b["total_boxes"],
+            "total_gross_weight": round(b["total_gross_weight"], 3),
+            "total_tare_weight": round(b["total_tare_weight"], 3),
+            "total_net_weight": round(b["total_net_weight"], 3),
+            "tare_missing": b["tare_missing"],
+        })
     return {
         "items": items,
         "totals": {
@@ -812,6 +973,7 @@ def records_size_summary(
             "total_gross_weight": round(sum(i["total_gross_weight"] for i in items), 3),
             "total_tare_weight": round(sum(i["total_tare_weight"] for i in items), 3),
             "total_net_weight": round(sum(i["total_net_weight"] for i in items), 3),
+            "tare_missing": sum(i["tare_missing"] for i in items),
         },
     }
 
@@ -820,35 +982,44 @@ def records_size_summary(
 def records_daily_summary(
     db: Annotated[Session, Depends(get_db)], _: CurrentUser,
     product_id: int | None = None, size: str = "", date_from: str = "", date_to: str = "",
+    category: str = "", grade_type: str = "", variant: str = "",
 ):
     """Date-wise production summary: per production date — boxes, gross, tare,
-    net weight (box-wise records; the weighing workflow)."""
-    q = select(
-        ProductionRecord.production_date.label("day"),
-        func.count().label("boxes"),
-        func.coalesce(func.sum(ProductionRecord.gross_weight), 0).label("gross"),
-        func.coalesce(func.sum(ProductionRecord.tare_weight), 0).label("tare"),
-        func.coalesce(func.sum(ProductionRecord.net_weight), 0).label("net"),
+    net weight (box-wise records; the weighing workflow). Respects the same
+    filters as the records list."""
+    stmt = _apply_filters(
+        select(ProductionRecord),
+        search="", product_id=product_id, size=size, grade="",
+        date_from=date_from, date_to=date_to, sync_status="", record_status="",
+        category=category, grade_type=grade_type, variant=variant,
     )
-    if product_id:
-        q = q.where(ProductionRecord.product_id == product_id)
-    if size:
-        q = q.where(func.lower(func.replace(ProductionRecord.size, " ", ""))
-                    == ws.normalize_size(size))
-    if date_from:
-        q = q.where(ProductionRecord.production_date >= date.fromisoformat(date_from))
-    if date_to:
-        q = q.where(ProductionRecord.production_date <= date.fromisoformat(date_to))
-    q = q.group_by(ProductionRecord.production_date).order_by(ProductionRecord.production_date.desc())
+    rows = db.scalars(stmt).all()
+
+    buckets: dict = {}
+    for r in rows:
+        key = r.production_date
+        b = buckets.setdefault(key, {
+            "total_boxes": 0, "total_gross_weight": 0.0,
+            "total_tare_weight": 0.0, "total_net_weight": 0.0, "tare_missing": 0,
+        })
+        b["total_boxes"] += 1
+        b["total_gross_weight"] += float(r.gross_weight or 0)
+        b["total_tare_weight"] += float(r.tare_weight or 0)
+        b["total_net_weight"] += float(r.net_weight or 0)
+        if r.net_weight is None:
+            b["tare_missing"] += 1
+
     items = [
         {
-            "production_date": r.day,
-            "total_boxes": int(r.boxes),
-            "total_gross_weight": round(float(r.gross or 0), 3),
-            "total_tare_weight": round(float(r.tare or 0), 3),
-            "total_net_weight": round(float(r.net or 0), 3),
+            "production_date": day,
+            "total_boxes": buckets[day]["total_boxes"],
+            "total_gross_weight": round(buckets[day]["total_gross_weight"], 3),
+            "total_tare_weight": round(buckets[day]["total_tare_weight"], 3),
+            "total_net_weight": round(buckets[day]["total_net_weight"], 3),
+            "tare_missing": buckets[day]["tare_missing"],
         }
-        for r in db.execute(q).all()
+        # Most recent day first, matching the previous aggregate ordering.
+        for day in sorted(buckets, key=lambda d: d or date.min, reverse=True)
     ]
     return {
         "items": items,
@@ -857,9 +1028,23 @@ def records_daily_summary(
             "total_gross_weight": round(sum(i["total_gross_weight"] for i in items), 3),
             "total_tare_weight": round(sum(i["total_tare_weight"] for i in items), 3),
             "total_net_weight": round(sum(i["total_net_weight"] for i in items), 3),
+            "tare_missing": sum(i["tare_missing"] for i in items),
             "days": len(items),
         },
     }
+
+
+@router.get("/records/grouped-summary", response_model=dict)
+def records_grouped_summary(
+    db: Annotated[Session, Depends(get_db)], _: CurrentUser,
+    group_by: str = Query("category"),
+):
+    """Modern grouped totals (grade_type / category / variant / film_size /
+    date) with READY / Tare Missing counts per bucket."""
+    try:
+        return ws.grouped_summary(db, group_by)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 @router.get("/records/sizes", response_model=dict)
@@ -884,20 +1069,23 @@ def records_csv(
     db: Annotated[Session, Depends(get_db)], _: CurrentUser,
     search: str = "", product_id: int | None = None, size: str = "", grade: str = "",
     date_from: str = "", date_to: str = "", sync_status: str = "", record_status: str = "",
+    category: str = "", grade_type: str = "", variant: str = "",
 ):
-    """Box-wise production report as CSV."""
+    """Box-wise production report as CSV (exports ALL filtered rows)."""
     stmt = _apply_filters(
         select(ProductionRecord),
         search=search, product_id=product_id, size=size, grade=grade,
         date_from=date_from, date_to=date_to, sync_status=sync_status,
-        record_status=record_status,
+        record_status=record_status, category=category, grade_type=grade_type,
+        variant=variant,
     )
     rows = db.scalars(
         stmt.order_by(ProductionRecord.production_date.desc(), ProductionRecord.id.desc())
     ).all()
     headers = ["Production Date", "Weighed At (UTC)", "Weighing Date (IST)",
                "Weighing Time (IST)", "Weighing Source", "Box No", "Barcode", "Product", "Item Code",
-               "Size", "Grade", "Micron", "Gross Weight", "Tare Weight",
+               "Size", "Grade", "Grade Type", "Category", "Film Width", "Machine PLU",
+               "Micron", "Gross Weight", "Tare Weight",
                "Net Weight", "Record Status", "Inventory Sync", "Remark", "Created At"]
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -912,7 +1100,11 @@ def records_csv(
             r.box_number, r.barcode or "",
             _display_product_name(r),
             r.product.item_code if r.product else "",
-            r.size, r.grade, r.micron,
+            r.size, r.grade,
+            r.grade_type or "", r.category or "",
+            r.film_width_mm if r.film_width_mm is not None else "",
+            r.machine_plu_name or "",
+            r.micron,
             r.gross_weight,
             r.tare_weight if r.tare_weight is not None else "",
             r.net_weight if r.net_weight is not None else "",
@@ -932,6 +1124,7 @@ def list_records(
     db: Annotated[Session, Depends(get_db)], _: CurrentUser,
     search: str = "", product_id: int | None = None, size: str = "", grade: str = "",
     date_from: str = "", date_to: str = "", sync_status: str = "", record_status: str = "",
+    category: str = "", grade_type: str = "", variant: str = "",
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
 ):
     """Box-wise production records (the packing-slip ledger)."""
@@ -939,7 +1132,8 @@ def list_records(
         select(ProductionRecord),
         search=search, product_id=product_id, size=size, grade=grade,
         date_from=date_from, date_to=date_to, sync_status=sync_status,
-        record_status=record_status,
+        record_status=record_status, category=category, grade_type=grade_type,
+        variant=variant,
     )
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = db.scalars(
@@ -963,7 +1157,7 @@ def create_record(body: WeighingTransactionIn, db: Annotated[Session, Depends(ge
         raise HTTPException(status_code=code, detail=result["error"])
     record = result["record"]
     write_audit(db, user, "CREATE", "production_records", record.id,
-                f"Production record box {record.box_number} ({record.product_name}, "
+                f"Production record box {record.box_number} ({_display_product_name(record)}, "
                 f"net {record.net_weight if record.net_weight is not None else '—'} kg)")
     return _serialize_record(record)
 
@@ -978,12 +1172,65 @@ def recalculate_tare_missing_records(
     Uses existing active tare settings and the original machine payload to
     derive a missing core size. Inventory posting remains exactly-once.
     """
-    result = ws.recalculate_tare_missing(db, dry_run=dry_run)
+    result = ws.recalculate_tare_missing(
+        db, dry_run=dry_run, scope=ws.load_verified_historical_scope()
+    )
     write_audit(
         db, user, "UPDATE", "production_records", None,
-        f"Recalculate tare missing (dry_run={dry_run}, eligible={result['eligible_count']})",
+        f"Recalculate tare missing (dry_run={dry_run}, "
+        f"scope={result['scope_count']}, eligible={result['eligible_count']})",
     )
     return result
+
+
+@router.patch("/records/{record_id}", response_model=dict)
+def update_record(
+    record_id: int, body: ProductionRecordUpdate,
+    db: Annotated[Session, Depends(get_db)], user: AllStaff,
+):
+    """Edit safe fields of a production record. Stock-affecting edits reverse
+    and repost inventory exactly once via the service layer."""
+    record = get_or_404(db, ProductionRecord, record_id)
+    changes = body.model_dump(exclude_unset=True)
+    try:
+        record = ws.edit_production_record(
+            db, record, changes, user.full_name or user.username
+        )
+    except (ws.BoxConflictError, ws.DuplicateTransactionError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    write_audit(db, user, "UPDATE", "production_records", record.id,
+                f"Edited production record {record.id}", changes=changes)
+    return _serialize_record(record)
+
+
+@router.post("/records/{record_id}/manual-tare", response_model=dict)
+def apply_manual_tare_to_record(
+    record_id: int, body: ManualTareIn,
+    db: Annotated[Session, Depends(get_db)], user: AllStaff,
+):
+    """Apply an operator-supplied tare to a single Tare Missing record,
+    optionally saving it as a future tare setting."""
+    record = get_or_404(db, ProductionRecord, record_id)
+    try:
+        record = ws.apply_manual_tare(
+            db, record,
+            tare_weight=body.tare_weight,
+            save_for_future=body.save_for_future,
+            notes=body.notes,
+            user_name=user.full_name or user.username,
+            grade_type=body.grade_type,
+            category=body.category,
+            film_width_mm=body.film_width_mm,
+            core_size_mm=body.core_size_mm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    write_audit(db, user, "UPDATE", "production_records", record.id,
+                f"Manual tare {body.tare_weight:g} kg for record {record.id} "
+                f"(save_for_future={body.save_for_future})")
+    return _serialize_record(record)
 
 
 @router.get("/records/{record_id}", response_model=dict)

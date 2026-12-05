@@ -46,6 +46,107 @@ const RECEIVER_CLASS = {
   stopped: 'bg-slate-100 text-slate-600',
 }
 
+// Friendly labels for the new classification enums. Unknown values are shown
+// verbatim so the UI never invents a status the API did not return.
+const LABELS = {
+  HAND: 'Hand', MACHINE: 'Machine', UNKNOWN: 'Unknown',
+  REGULAR: 'Regular', PRINTING: 'Printing', MAXION: 'Maxion', SP: 'SP',
+  READY: 'Ready', TARE_MISSING: 'Tare Missing',
+  SYNCED: 'Synced', PENDING: 'Pending', FAILED: 'Failed',
+}
+const shown = (v) => v !== null && v !== undefined
+const labelOf = (v) => {
+  if (!shown(v) || v === '') return '—'
+  const s = String(v)
+  return LABELS[s.toUpperCase()] || s
+}
+const fmtKg = (v) => (shown(v) ? fmtNum(v) : '—')
+const CATEGORY_OPTIONS = ['REGULAR', 'PRINTING', 'MAXION', 'SP']
+const GRADE_TYPE_OPTIONS = ['HAND', 'MACHINE', 'UNKNOWN']
+const MANUAL_GRADE_TYPES = ['HAND', 'MACHINE']
+const VARIANT_OPTIONS = ['S', 'M', 'L', 'XL']
+const RECORD_STATUS_OPTIONS = ['READY', 'TARE_MISSING']
+const FILTER_KEYS = ['search', 'product_id', 'size', 'grade', 'date_from', 'date_to',
+  'sync_status', 'record_status', 'category', 'grade_type', 'variant']
+
+// Summary breakdowns may arrive as a dict (new API) or a plain count (older
+// rows); read whichever numeric field is present without assuming a shape.
+const pickNum = (obj, keys) => {
+  if (!shown(obj) || typeof obj !== 'object') return undefined
+  for (const k of keys) {
+    const v = obj[k]
+    if (shown(v) && v !== '') return v
+  }
+  return undefined
+}
+const breakdown = (v) => {
+  if (!shown(v)) return null
+  if (typeof v === 'number') return { boxes: v, gross: undefined, tare: undefined, net: undefined }
+  return {
+    boxes: pickNum(v, ['total_boxes', 'boxes', 'count']),
+    gross: pickNum(v, ['total_gross_weight', 'gross_weight', 'gross']),
+    tare: pickNum(v, ['total_tare_weight', 'tare_weight', 'tare']),
+    net: pickNum(v, ['total_net_weight', 'net_weight', 'net']),
+  }
+}
+const breakdownBoxes = (v) => breakdown(v)?.boxes ?? 0
+
+// Grouped-summary rows may label their bucket with any of these keys.
+const GROUP_LABEL_KEYS = ['label', 'group_label', 'group', 'group_value', 'name', 'key', 'value',
+  'grade_type', 'category', 'variant', 'film_size', 'production_date', 'date', 'size']
+const groupLabel = (r) => {
+  for (const k of GROUP_LABEL_KEYS) if (shown(r[k]) && r[k] !== '') return String(r[k])
+  return '—'
+}
+const groupNum = (r, ...keys) => {
+  for (const k of keys) if (shown(r[k])) return r[k]
+  return 0
+}
+const groupedColumns = (title) => [
+  { key: '_label', label: title, render: (r) => <span className="font-medium">{labelOf(groupLabel(r))}</span> },
+  { key: '_boxes', label: 'Boxes', render: (r) => <span className="font-semibold tabular-nums">{fmtNum(groupNum(r, 'total_boxes', 'boxes', 'count'))}</span> },
+  { key: '_gross', label: 'Gross', render: (r) => <span className="tabular-nums">{fmtWt(groupNum(r, 'total_gross_weight', 'gross_weight', 'gross'))}</span> },
+  { key: '_tare', label: 'Tare', render: (r) => <span className="tabular-nums">{fmtWt(groupNum(r, 'total_tare_weight', 'tare_weight', 'tare'))}</span> },
+  { key: '_net', label: 'Net', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtWt(groupNum(r, 'total_net_weight', 'net_weight', 'net'))}</span> },
+]
+
+function ReadinessCard({ label, value, tone }) {
+  const b = breakdown(value)
+  return (
+    <div className={`rounded-xl border px-4 py-3 ${tone}`}>
+      <div className="text-[0.6875rem] font-semibold uppercase tracking-wide">{label}</div>
+      <div className="text-xl font-bold tabular-nums mt-0.5">{shown(b?.boxes) ? fmtNum(b.boxes) : '—'} <span className="text-xs font-medium">boxes</span></div>
+      <div className="text-[0.6875rem] mt-1 tabular-nums opacity-80 flex flex-wrap gap-x-3">
+        {shown(b?.gross) && <span>Gross {fmtWt(b.gross)}</span>}
+        {shown(b?.tare) && <span>Tare {fmtWt(b.tare)}</span>}
+        {shown(b?.net) && <span>Net {fmtWt(b.net)}</span>}
+      </div>
+    </div>
+  )
+}
+
+function DetailField({ label, value, children, span = false }) {
+  return (
+    <div className={span ? 'col-span-2 sm:col-span-3' : ''}>
+      <div className="text-[0.6875rem] font-semibold uppercase tracking-wide text-slate-400">{label}</div>
+      <div className="text-sm text-slate-800 mt-0.5 break-words">{children ?? (!shown(value) || value === '' ? '—' : value)}</div>
+    </div>
+  )
+}
+
+// Turn a raw machine error into an operator-friendly classification hint.
+const friendlyFailure = (msg) => {
+  const s = String(msg || '').toLowerCase()
+  if (!s) return 'No error captured — review the raw payload.'
+  if (s.includes('tare') || s.includes('setting')) return 'Tare setting missing — configure Tare Weight, then retry.'
+  if (s.includes('duplicate')) return 'Duplicate transaction — already received.'
+  if (s.includes('barcode') || s.includes('box')) return 'Box / barcode validation failed.'
+  if (s.includes('product') || s.includes('plu')) return 'Product / PLU could not be matched.'
+  if (s.includes('weight') || s.includes('gross')) return 'Weight value invalid or missing.'
+  if (s.includes('parse') || s.includes('frame') || s.includes('serial')) return 'Malformed machine frame — check serial/TCP settings.'
+  return 'Requires manual review — see the error details.'
+}
+
 export function SyncBadge({ status }) {
   return <Badge className={SYNC_CLASS[status] || 'bg-slate-100 text-slate-600'} dot>{status || '—'}</Badge>
 }
@@ -55,7 +156,10 @@ export function RecordStatusBadge({ status }) {
   return <Badge className="bg-amber-100 text-amber-700" dot>Tare Missing</Badge>
 }
 
-const EMPTY_FILTERS = { search: '', product_id: '', size: '', grade: '', date_from: '', date_to: '', sync_status: '' }
+const EMPTY_FILTERS = {
+  search: '', product_id: '', size: '', grade: '', date_from: '', date_to: '',
+  sync_status: '', record_status: '', category: '', grade_type: '', variant: '',
+}
 const filterParams = (f) => ({
   search: f.search || undefined,
   product_id: f.product_id || undefined,
@@ -64,6 +168,10 @@ const filterParams = (f) => ({
   date_from: f.date_from || undefined,
   date_to: f.date_to || undefined,
   sync_status: f.sync_status || undefined,
+  record_status: f.record_status || undefined,
+  category: f.category || undefined,
+  grade_type: f.grade_type || undefined,
+  variant: f.variant || undefined,
 })
 
 // ---------------------------------------------------------------------------
@@ -81,20 +189,37 @@ export function ProductionRecordsTab({ products }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [filters, setFilters] = useState(EMPTY_FILTERS)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(50)
 
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({})
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
   const [recalcBusy, setRecalcBusy] = useState(false)
+  const [recalcResult, setRecalcResult] = useState(null)
+
+  const [showDetails, setShowDetails] = useState(false)
+  const [detailRecord, setDetailRecord] = useState(null)
+
+  const [showEdit, setShowEdit] = useState(false)
+  const [editForm, setEditForm] = useState({})
+  const [editError, setEditError] = useState('')
+  const [editSaving, setEditSaving] = useState(false)
+
+  const [showManual, setShowManual] = useState(false)
+  const [manualForm, setManualForm] = useState({})
+  const [manualError, setManualError] = useState('')
+  const [manualSaving, setManualSaving] = useState(false)
 
   const load = () => {
     setLoading(true)
     setError('')
-    const params = { ...filterParams(filters), page_size: 500 }
+    const q = filterParams(filters)
+    const params = { ...q, page, page_size: pageSize }
     return Promise.all([
       api.get('/production/records', { params }),
-      api.get('/production/records/summary', { params }),
+      api.get('/production/records/summary', { params: q }),
     ])
       .then(([r, s]) => { setItems(r.data.items || []); setTotal(r.data.total || 0); setSummary(s.data) })
       .catch((e) => { setError(e.response?.data?.detail || e.message); setItems([]) })
@@ -104,7 +229,7 @@ export function ProductionRecordsTab({ products }) {
     .then((r) => setSizes(r.data.items || [])).catch(() => {})
 
   useEffect(() => { loadSizes() }, [])
-  useEffect(() => { load() }, [filters])
+  useEffect(() => { load() }, [filters, page, pageSize])
 
   const openNew = () => {
     setForm({ production_date: today(), gross_weight: '', box_number: '', barcode: '', size: '', core_size_mm: '', grade: '', micron: '', remark: '', product_id: null, product: '' })
@@ -158,22 +283,18 @@ export function ProductionRecordsTab({ products }) {
       .catch((e) => alert('Retry failed: ' + (e.response?.data?.detail || e.message)))
   }
 
+  // Preview only: the recalculation endpoint is never called with dry_run=false
+  // from the UI. The detailed scope is shown for review; performing the real
+  // recalculation requires an explicit, separately approved action.
   const recalculateTareMissing = async () => {
     if (recalcBusy) return
     setRecalcBusy(true)
+    setRecalcResult(null)
     try {
-      const preview = await api.post('/production/records/recalculate-tare-missing', null, { params: { dry_run: true } })
-      const count = preview.data?.eligible_count || 0
-      if (!count) {
-        alert('No eligible Tare Missing records found.')
-        return
-      }
-      if (!window.confirm(`Recalculate ${count} Tare Missing record(s)? Existing tare settings will be used and inventory posted exactly once.`)) return
-      const res = await api.post('/production/records/recalculate-tare-missing', null, { params: { dry_run: false } })
-      alert(`Recalculated ${res.data?.updated_count || 0} record(s).`)
-      load()
+      const res = await api.post('/production/records/recalculate-tare-missing', null, { params: { dry_run: true } })
+      setRecalcResult(res.data || {})
     } catch (e) {
-      alert('Recalculate failed: ' + (e.response?.data?.detail || e.message))
+      setRecalcResult({ error: e.response?.data?.detail || e.message })
     } finally {
       setRecalcBusy(false)
     }
@@ -186,9 +307,108 @@ export function ProductionRecordsTab({ products }) {
       .catch((e) => alert('Delete failed: ' + (e.response?.data?.detail || e.message)))
   }
 
-  const setFilter = (patch) => setFilters((f) => ({ ...f, ...patch }))
-  const hasFilters = filters.search || filters.product_id || filters.size || filters.date_from || filters.date_to || filters.sync_status
-  const activeFilterCount = [filters.search, filters.product_id, filters.size, filters.date_from, filters.date_to, filters.sync_status].filter(Boolean).length
+  const openEdit = (r) => {
+    setEditForm({
+      id: r.id, product_name: r.product_name || '', machine_plu_name: r.machine_plu_name || '',
+      size: r.size || '', category: r.category || 'REGULAR', grade_type: r.grade_type || 'UNKNOWN',
+      core_size_mm: r.core_size_mm ?? '', grade: r.grade || '', micron: r.micron || '',
+      box_number: r.box_number || '', gross_weight: r.gross_weight ?? '',
+      tare_weight: r.tare_weight ?? '', remark: r.remark || '',
+    })
+    setEditError('')
+    setShowEdit(true)
+  }
+
+  const saveEdit = async () => {
+    setEditError('')
+    const gross = Number(editForm.gross_weight)
+    if (!Number.isFinite(gross) || gross <= 0) { setEditError('Gross Weight must be greater than 0.'); return }
+    const tareRaw = editForm.tare_weight ?? ''
+    const tare = tareRaw === '' ? null : Number(tareRaw)
+    if (tare !== null && (!Number.isFinite(tare) || tare < 0)) { setEditError('Tare Weight cannot be negative.'); return }
+    const net = tare === null ? null : gross - tare
+    if (net !== null && net < 0) { setEditError(`Net Weight cannot be negative (Gross ${fmtWt(gross)} − Tare ${fmtWt(tare)}). Reduce the tare.`); return }
+    const coreRaw = editForm.core_size_mm ?? ''
+    const core = coreRaw === '' ? null : Number(coreRaw)
+    if (core !== null && (!Number.isInteger(core) || core <= 0)) { setEditError('Core Size must be a positive whole number in mm.'); return }
+    setEditSaving(true)
+    try {
+      const patch = {
+        product_name: String(editForm.product_name || '').trim() || undefined,
+        machine_plu_name: String(editForm.machine_plu_name || '').trim() || undefined,
+        size: String(editForm.size || '').trim() || undefined,
+        category: editForm.category || undefined,
+        grade_type: editForm.grade_type || undefined,
+        grade: editForm.grade || undefined,
+        micron: editForm.micron || undefined,
+        box_number: String(editForm.box_number || '').trim() || undefined,
+        gross_weight: gross,
+        remark: editForm.remark || '',
+      }
+      if (core !== null) patch.core_size_mm = core
+      if (tare !== null) patch.tare_weight = tare
+      await api.patch(`/production/records/${editForm.id}`, patch)
+      setShowEdit(false)
+      load()
+    } catch (e) {
+      setEditError(e.response?.data?.detail || e.message)
+    } finally {
+      setEditSaving(false)
+    }
+  }
+
+  const eGross = Number(editForm.gross_weight) || 0
+  const eTareRaw = editForm.tare_weight ?? ''
+  const eTare = eTareRaw === '' ? null : Number(eTareRaw)
+  const eNet = eTare === null ? null : eGross - eTare
+
+  const openManual = (r) => {
+    setManualForm({
+      id: r.id, gross_weight: r.gross_weight, box_number: r.box_number,
+      tare_weight: '', save_for_future: false, notes: '',
+      grade_type: r.grade_type, category: r.category,
+      film_width_mm: r.film_width_mm, core_size_mm: r.core_size_mm,
+    })
+    setManualError('')
+    setShowManual(true)
+  }
+
+  const saveManual = async () => {
+    setManualError('')
+    const gross = Number(manualForm.gross_weight)
+    const tareRaw = manualForm.tare_weight ?? ''
+    const tare = Number(tareRaw)
+    if (tareRaw === '' || !Number.isFinite(tare) || tare <= 0) { setManualError('Enter a Tare Weight greater than 0.'); return }
+    const net = gross - tare
+    if (net < 0) { setManualError(`Net Weight cannot be negative (Gross ${fmtWt(gross)} − Tare ${fmtWt(tare)}). Reduce the tare.`); return }
+    setManualSaving(true)
+    try {
+      const body = { tare_weight: tare, save_for_future: !!manualForm.save_for_future, notes: manualForm.notes || '' }
+      if (manualForm.save_for_future) {
+        if (manualForm.grade_type && manualForm.grade_type !== 'UNKNOWN') body.grade_type = manualForm.grade_type
+        if (manualForm.category && manualForm.category !== 'PRINTING') body.category = manualForm.category
+        if (manualForm.film_width_mm) body.film_width_mm = Number(manualForm.film_width_mm)
+        if (manualForm.core_size_mm) body.core_size_mm = Number(manualForm.core_size_mm)
+      }
+      await api.post(`/production/records/${manualForm.id}/manual-tare`, body)
+      setShowManual(false)
+      load()
+    } catch (e) {
+      setManualError(e.response?.data?.detail || e.message)
+    } finally {
+      setManualSaving(false)
+    }
+  }
+
+  const mGross = Number(manualForm.gross_weight) || 0
+  const mTareRaw = manualForm.tare_weight ?? ''
+  const mTare = mTareRaw === '' ? null : Number(mTareRaw)
+  const mNet = mTare === null ? null : mGross - mTare
+
+  const setFilter = (patch) => { setFilters((f) => ({ ...f, ...patch })); setPage(1) }
+  const hasFilters = FILTER_KEYS.some((k) => filters[k])
+  const activeFilterCount = FILTER_KEYS.filter((k) => filters[k]).length
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
   const cols = [
     { key: 'production_date', label: 'Date', render: (r) => r.production_date || '—' },
@@ -196,7 +416,7 @@ export function ProductionRecordsTab({ products }) {
     { key: 'weighing_time', label: 'Weighing Time (IST)', render: (r) => <span className="tabular-nums">{weighTime(r)}</span> },
     { key: 'box_number', label: 'Box No', render: (r) => <span className="font-semibold tabular-nums">{r.box_number}</span> },
     { key: 'barcode', label: 'Barcode', render: (r) => <span className="font-mono text-xs">{r.barcode || '—'}</span> },
-    { key: 'product_name', label: 'Product', render: (r) => <span className="font-medium">{r.product?.model || r.product_name || '—'}</span> },
+    { key: 'product_name', label: 'Product', render: (r) => <span className="font-medium">{r.product_name || r.machine_plu_name || r.product?.model || '—'}</span> },
     { key: 'size', label: 'Film Size', render: (r) => r.size || '—' },
     { key: 'core_size_mm', label: 'Core', render: (r) => r.core_size_mm ? `${r.core_size_mm} mm` : '—' },
     { key: 'grade', label: 'Grade', render: (r) => r.grade || '—' },
@@ -212,6 +432,12 @@ export function ProductionRecordsTab({ products }) {
     { key: 'remark', label: 'Remark', render: (r) => <span className="text-slate-500 text-xs max-w-[14rem] truncate block" title={r.remark || ''}>{r.remark || '—'}</span> },
     { key: 'actions', label: '', render: (r) => (
       <div className="flex items-center gap-0.5">
+        {(canWrite || canManage) && (
+          <button onClick={(e) => { e.stopPropagation(); openEdit(r) }} className="text-slate-400 hover:text-blue-600 p-1 hover:bg-blue-50 rounded" title="Edit record"><Pencil size={14} /></button>
+        )}
+        {(canWrite || canManage) && r.record_status === 'TARE_MISSING' && (
+          <button onClick={(e) => { e.stopPropagation(); openManual(r) }} className="text-amber-500 hover:text-amber-700 p-1 hover:bg-amber-50 rounded" title="Enter manual tare"><Scale size={14} /></button>
+        )}
         {r.inventory_sync_status !== 'SYNCED' && canWrite && (
           <button onClick={(e) => { e.stopPropagation(); retrySync(r) }} className="text-slate-400 hover:text-blue-600 p-1 hover:bg-blue-50 rounded" title={r.inventory_sync_error || 'Retry inventory sync'}><RotateCcw size={14} /></button>
         )}
@@ -232,8 +458,21 @@ export function ProductionRecordsTab({ products }) {
         <StatCard label="Total Net Weight" value={summary ? fmtWt(summary.total_net_weight) : '—'} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
       </div>
 
+      {summary?.note && (
+        <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
+          <Info size={16} className="mt-0.5 shrink-0" />
+          <span>{summary.note}</span>
+        </div>
+      )}
+
+      {/* Record readiness breakdown (Gross includes Tare Missing records) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <ReadinessCard label="Ready" value={summary?.ready} tone="border-green-200 bg-green-50/70 text-green-700" />
+        <ReadinessCard label="Tare Missing" value={summary?.tare_missing} tone="border-amber-200 bg-amber-50/70 text-amber-700" />
+      </div>
+
       {/* Sync / attention status */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         <div className="rounded-xl border border-green-200 bg-green-50/70 px-4 py-3">
           <div className="text-[0.6875rem] font-semibold uppercase tracking-wide text-green-700">Synced</div>
           <div className="text-xl font-bold text-green-700 tabular-nums mt-0.5">{summary ? fmtNum(summary.synced) : '—'}</div>
@@ -246,26 +485,38 @@ export function ProductionRecordsTab({ products }) {
           <div className="text-[0.6875rem] font-semibold uppercase tracking-wide text-red-700">Sync Failed</div>
           <div className="text-xl font-bold text-red-700 tabular-nums mt-0.5">{summary ? fmtNum(summary.sync_failed) : '—'}</div>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
-          <div className="text-[0.6875rem] font-semibold uppercase tracking-wide text-slate-600">Tare Missing</div>
-          <div className="text-xl font-bold text-slate-700 tabular-nums mt-0.5">{summary ? fmtNum(summary.tare_missing) : '—'}</div>
-        </div>
       </div>
 
-      {summary && (summary.tare_missing > 0 || summary.sync_failed > 0) && (
+      {summary && (breakdownBoxes(summary.tare_missing) > 0 || summary.sync_failed > 0) && (
         <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-4 py-2.5 text-sm flex items-start gap-2">
-          <AlertTriangle size={16} className="mt-0.5 shrink-0 mt-0.5" />
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
           <span>
-            {summary.tare_missing > 0 && <><b>{summary.tare_missing}</b> record(s) missing tare (net not calculated). Configure in <b>Tare Weight Settings</b>, then Retry Sync. </>}
+            {breakdownBoxes(summary.tare_missing) > 0 && <><b>{fmtNum(breakdownBoxes(summary.tare_missing))}</b> record(s) missing tare (net not calculated). Use <b>Manual Tare</b> or configure <b>Tare Weight Settings</b>. </>}
             {summary.sync_failed > 0 && <><b>{summary.sync_failed}</b> record(s) failed inventory posting — use Retry Sync.</>}
           </span>
+        </div>
+      )}
+
+      {recalcResult && (
+        <div className="rounded-lg bg-slate-50 border border-slate-200 px-4 py-3 text-xs text-slate-700">
+          <div className="font-semibold text-slate-700 mb-1.5 flex items-center gap-1.5"><Info size={13} /> Recalculation preview (dry run — no changes applied)</div>
+          {recalcResult.error
+            ? <div className="text-red-600">{recalcResult.error}</div>
+            : (
+              <div className="flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
+                <span>Scope: <b>{fmtNum(recalcResult.scope_count ?? 0)}</b></span>
+                <span>Eligible: <b>{fmtNum((recalcResult.eligible_ids || []).length || recalcResult.eligible_count || 0)}</b></span>
+                <span>Manual review: <b>{fmtNum((recalcResult.manual_review_ids || []).length || recalcResult.manual_review_count || 0)}</b></span>
+              </div>
+            )}
+          <div className="text-slate-400 mt-1.5">Actual recalculation requires approval — this preview made no changes.</div>
         </div>
       )}
 
       <Card title="Box-wise Production Records" subtitle="Permanent packing records from weighing machine, simulation, or manual entry"
         actions={
           <div className="flex items-center gap-2 flex-wrap">
-            {canManage && <button onClick={recalculateTareMissing} disabled={recalcBusy} className="btn btn-secondary"><RefreshCw size={15} /> {recalcBusy ? 'Checking…' : 'Recalc Tare Missing'}</button>}
+            {canManage && <button onClick={recalculateTareMissing} disabled={recalcBusy} className="btn btn-secondary"><RefreshCw size={15} /> {recalcBusy ? 'Checking…' : 'Preview Tare Recalc'}</button>}
             <button onClick={() => downloadFile(`/production/records/report/csv${buildQuery(filters)}`, 'production_records.csv')} className="btn btn-secondary"><Download size={15} /> Export CSV</button>
             <button onClick={load} className="btn btn-secondary"><RefreshCw size={15} /> Refresh</button>
             {canWrite && <button onClick={openNew} className="btn btn-primary"><Plus size={15} /> New Record</button>}
@@ -277,7 +528,7 @@ export function ProductionRecordsTab({ products }) {
             <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Filters</div>
             <div className="flex items-center gap-2">
               {hasFilters && <span className="text-xs text-slate-500">{activeFilterCount} active</span>}
-              {hasFilters && <button onClick={() => setFilters(EMPTY_FILTERS)} className="btn btn-secondary btn-sm">Clear all</button>}
+              {hasFilters && <button onClick={() => { setFilters(EMPTY_FILTERS); setPage(1) }} className="btn btn-secondary btn-sm">Clear all</button>}
             </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
@@ -311,6 +562,34 @@ export function ProductionRecordsTab({ products }) {
                 <option value="FAILED">Failed</option>
               </select>
             </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Category</label>
+              <select value={filters.category} onChange={(e) => setFilter({ category: e.target.value })} className="input w-full">
+                <option value="">All categories</option>
+                {CATEGORY_OPTIONS.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Grade Type</label>
+              <select value={filters.grade_type} onChange={(e) => setFilter({ grade_type: e.target.value })} className="input w-full">
+                <option value="">All grade types</option>
+                {GRADE_TYPE_OPTIONS.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Variant</label>
+              <select value={filters.variant} onChange={(e) => setFilter({ variant: e.target.value })} className="input w-full">
+                <option value="">All variants</option>
+                {VARIANT_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Record Status</label>
+              <select value={filters.record_status} onChange={(e) => setFilter({ record_status: e.target.value })} className="input w-full">
+                <option value="">All records</option>
+                {RECORD_STATUS_OPTIONS.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+              </select>
+            </div>
             <div className="xl:col-span-1 sm:col-span-2 lg:col-span-3 xl:col-span-6">
               <label className="block text-xs text-slate-500 mb-1">Production Date Range</label>
               <div className="flex items-center gap-2 flex-wrap">
@@ -329,7 +608,26 @@ export function ProductionRecordsTab({ products }) {
         </div>
         {loading ? <Loading /> : error ? <Empty text={error} /> : items.length === 0
           ? <Empty text={hasFilters ? 'No records match the current filters.' : 'No production records yet — records arrive from the weighing machine, simulation or manual entry.'} />
-          : <Table columns={cols} data={items} keyField="id" stickyColumns={['product_name']} />}
+          : <Table columns={cols} data={items} keyField="id" stickyColumns={['product_name']}
+              onRowClick={(r) => { setDetailRecord(r); setShowDetails(true) }} />}
+
+        {/* Pagination — CSV export uses buildQuery() and is independent of page/page_size */}
+        <div className="flex items-center justify-between flex-wrap gap-2 mt-3 pt-3 border-t border-slate-100">
+          <div className="text-xs text-slate-500">
+            {total > 0 ? `Showing ${fmtNum((page - 1) * pageSize + 1)}–${fmtNum(Math.min(page * pageSize, total))} of ${fmtNum(total)}` : 'No records'}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-600">Page {page} of {totalPages}</span>
+            <select value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(1) }} className="input w-28 py-1 text-xs" title="Rows per page">
+              <option value={25}>25 / page</option>
+              <option value={50}>50 / page</option>
+              <option value={100}>100 / page</option>
+              <option value={200}>200 / page</option>
+            </select>
+            <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1} className="btn btn-secondary btn-sm">Prev</button>
+            <button onClick={() => setPage((p) => p + 1)} disabled={page >= totalPages} className="btn btn-secondary btn-sm">Next</button>
+          </div>
+        </div>
       </Card>
 
       {/* Manual record entry modal */}
@@ -386,13 +684,118 @@ export function ProductionRecordsTab({ products }) {
           </div>
         </div>
       </Modal>
+
+      {/* Compact record detail view (row click) */}
+      <Modal open={showDetails} title="Production Record Details"
+        subtitle={detailRecord ? `Box ${detailRecord.box_number} · ${detailRecord.product_name || '—'}` : ''}
+        onClose={() => setShowDetails(false)} wide>
+        {detailRecord && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3">
+            <DetailField label="Product (sticker PLU)" value={detailRecord.product_name} span />
+            <DetailField label="Machine PLU Name" value={detailRecord.machine_plu_name} span />
+            <DetailField label="Master Product Model" value={detailRecord.product?.model} />
+            <DetailField label="Box No" value={detailRecord.box_number} />
+            <DetailField label="Film Size" value={detailRecord.size} />
+            <DetailField label="Category" value={labelOf(detailRecord.category)} />
+            <DetailField label="Grade Type" value={labelOf(detailRecord.grade_type)} />
+            <DetailField label="Core Size" value={detailRecord.core_size_mm ? `${detailRecord.core_size_mm} mm` : null} />
+            <DetailField label="Grade" value={detailRecord.grade} />
+            <DetailField label="Micron" value={detailRecord.micron} />
+            <DetailField label="Film Width" value={detailRecord.film_width_mm ? `${detailRecord.film_width_mm} mm` : null} />
+            <DetailField label="Gross" value={fmtWt(detailRecord.gross_weight)} />
+            <DetailField label="Tare" value={fmtWt(detailRecord.tare_weight)} />
+            <DetailField label="Net" value={fmtWt(detailRecord.net_weight)} />
+            <DetailField label="Tare Source" value={detailRecord.tare_source} />
+            <DetailField label="Record Status"><RecordStatusBadge status={detailRecord.record_status} /></DetailField>
+            <DetailField label="Inventory Sync"><SyncBadge status={detailRecord.inventory_sync_status} /></DetailField>
+            <DetailField label="Transaction UID" value={detailRecord.transaction_uid} span />
+            <DetailField label="Remark" value={detailRecord.remark} span />
+            <DetailField label="Created At" value={detailRecord.created_at ? new Date(detailRecord.created_at).toLocaleString() : null} span />
+          </div>
+        )}
+      </Modal>
+
+      {/* Edit record */}
+      <Modal open={showEdit} title="Edit Production Record" subtitle="Sticker PLU is preserved — changes are validated and reposted by the backend"
+        onClose={() => setShowEdit(false)} wide
+        footer={<>
+          <button onClick={() => setShowEdit(false)} className="btn btn-secondary">Cancel</button>
+          <button onClick={saveEdit} disabled={editSaving} className="btn btn-primary">{editSaving ? 'Saving…' : 'Save Changes'}</button>
+        </>}>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+          {editError && <div className="sm:col-span-2 rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{editError}</div>}
+          <div className="sm:col-span-2"><label className="block text-slate-500 text-xs mb-1">Product (sticker PLU)</label>
+            <input value={editForm.product_name ?? ''} onChange={(e) => setEditForm({ ...editForm, product_name: e.target.value })} className="input" /></div>
+          <div className="sm:col-span-2"><label className="block text-slate-500 text-xs mb-1">Machine PLU Name</label>
+            <input value={editForm.machine_plu_name ?? ''} onChange={(e) => setEditForm({ ...editForm, machine_plu_name: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Film Size</label>
+            <input value={editForm.size ?? ''} onChange={(e) => setEditForm({ ...editForm, size: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Category</label>
+            <select value={editForm.category ?? ''} onChange={(e) => setEditForm({ ...editForm, category: e.target.value })} className="input w-full">
+              {CATEGORY_OPTIONS.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+            </select></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Grade Type</label>
+            <select value={editForm.grade_type ?? ''} onChange={(e) => setEditForm({ ...editForm, grade_type: e.target.value })} className="input w-full">
+              {GRADE_TYPE_OPTIONS.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+            </select></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Core Size (mm)</label>
+            <input type="number" min="1" step="1" value={editForm.core_size_mm ?? ''} onChange={(e) => setEditForm({ ...editForm, core_size_mm: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Grade</label>
+            <input value={editForm.grade ?? ''} onChange={(e) => setEditForm({ ...editForm, grade: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Micron</label>
+            <input value={editForm.micron ?? ''} onChange={(e) => setEditForm({ ...editForm, micron: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Box Number</label>
+            <input value={editForm.box_number ?? ''} onChange={(e) => setEditForm({ ...editForm, box_number: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Gross Weight (kg)</label>
+            <input type="number" min="0" step="0.001" value={editForm.gross_weight ?? ''} onChange={(e) => setEditForm({ ...editForm, gross_weight: e.target.value })} className="input" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Tare Weight (kg)</label>
+            <input type="number" min="0" step="0.001" value={editForm.tare_weight ?? ''} onChange={(e) => setEditForm({ ...editForm, tare_weight: e.target.value })} className="input" /></div>
+          <div className={`sm:col-span-2 rounded-lg border px-3 py-2 text-xs tabular-nums ${eNet !== null && eNet < 0 ? 'bg-red-50 border-red-200 text-red-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+            Gross {fmtWt(eGross)} · Tare {eTare === null ? '—' : fmtWt(eTare)} · Net <b className={eNet !== null && eNet < 0 ? '' : 'text-green-700'}>{eNet === null ? '—' : fmtWt(eNet)}</b>
+            {eNet !== null && eNet < 0 && <span className="ml-2">Net cannot be negative.</span>}
+          </div>
+          <div className="sm:col-span-2"><label className="block text-slate-500 text-xs mb-1">Remark</label>
+            <textarea value={editForm.remark ?? ''} onChange={(e) => setEditForm({ ...editForm, remark: e.target.value })} className="input" rows={2} /></div>
+        </div>
+      </Modal>
+
+      {/* Manual tare for TARE_MISSING records */}
+      <Modal open={showManual} title="Enter Manual Tare"
+        subtitle={manualForm.box_number ? `Box ${manualForm.box_number} · net will be calculated from this tare` : ''}
+        onClose={() => setShowManual(false)}
+        footer={<>
+          <button onClick={() => setShowManual(false)} className="btn btn-secondary">Cancel</button>
+          <button onClick={saveManual} disabled={manualSaving} className="btn btn-primary">{manualSaving ? 'Saving…' : 'Apply Manual Tare'}</button>
+        </>}>
+        <div className="grid grid-cols-1 gap-3 text-sm">
+          {manualError && <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{manualError}</div>}
+          <div><label className="block text-slate-500 text-xs mb-1">Gross Weight (read-only)</label>
+            <input value={mGross} readOnly className="input bg-slate-50 tabular-nums" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Tare Weight (kg) <span className="text-red-500">*</span></label>
+            <input type="number" min="0" step="0.001" value={manualForm.tare_weight ?? ''} onChange={(e) => setManualForm({ ...manualForm, tare_weight: e.target.value })} className="input" placeholder="Greater than 0" /></div>
+          <div className={`rounded-lg border px-3 py-2 text-xs tabular-nums ${mNet !== null && mNet < 0 ? 'bg-red-50 border-red-200 text-red-700' : 'bg-green-50 border-green-200 text-green-700'}`}>
+            Calculated Net = Gross {fmtWt(mGross)} − Tare {mTare === null ? '—' : fmtWt(mTare)} = <b>{mNet === null ? '—' : fmtWt(mNet)}</b>
+            {mNet !== null && mNet < 0 && <div className="mt-1">Net cannot be negative — reduce the tare.</div>}
+          </div>
+          <label className="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">
+            <input type="checkbox" checked={!!manualForm.save_for_future} onChange={(e) => setManualForm({ ...manualForm, save_for_future: e.target.checked })} className="mt-0.5" />
+            <span>Save this tare setting for future transactions?</span>
+          </label>
+          <div><label className="block text-slate-500 text-xs mb-1">Notes</label>
+            <textarea value={manualForm.notes ?? ''} onChange={(e) => setManualForm({ ...manualForm, notes: e.target.value })} className="input" rows={2} placeholder="Reason / reference for the manual tare" /></div>
+          <div className="text-[11px] text-slate-400">Tare must be greater than 0 and the resulting Net Weight must not be negative.</div>
+        </div>
+      </Modal>
     </div>
   )
 }
 
 function buildQuery(f) {
+  // CSV export covers every filtered record; pagination is deliberately omitted.
   const p = filterParams(f)
-  const qs = Object.entries(p).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
+  delete p.page
+  delete p.page_size
+  const qs = Object.entries(p).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
   return qs ? `?${qs}` : ''
 }
 
@@ -405,6 +808,9 @@ export function ProductionSummaryTab({ products }) {
   const [daily, setDaily] = useState([])
   const [dailyTotals, setDailyTotals] = useState(null)
   const [txns, setTxns] = useState([])
+  const [summary, setSummary] = useState(null)
+  const [groups, setGroups] = useState({ category: [], grade_type: [], variant: [], film_size: [], date: [] })
+  const [allRecords, setAllRecords] = useState([])
   const [loading, setLoading] = useState(true)
   const [productId, setProductId] = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -418,18 +824,35 @@ export function ProductionSummaryTab({ products }) {
   }
   const load = () => {
     setLoading(true)
+    const group = (by) => api.get('/production/records/grouped-summary', { params: { ...params, group_by: by } })
     return Promise.all([
+      api.get('/production/records/summary', { params }),
       api.get('/production/records/size-summary', { params }),
       api.get('/production/records/daily-summary', { params }),
+      group('category'),
+      group('grade_type'),
+      group('variant'),
+      group('film_size'),
+      group('date'),
+      api.get('/production/records', { params: { ...params, page_size: 500 } }),
       api.get('/production/machine/transactions', { params: { page_size: 100 } }),
     ])
-      .then(([s, d, t]) => {
+      .then(([sum, s, d, gc, gg, gv, gf, gd, rec, t]) => {
+        setSummary(sum.data || null)
         setItems(s.data.items || []); setTotals(s.data.totals || null)
         setDaily(d.data.items || []); setDailyTotals(d.data.totals || null)
+        setGroups({
+          category: gc.data.items || [], grade_type: gg.data.items || [],
+          variant: gv.data.items || [], film_size: gf.data.items || [], date: gd.data.items || [],
+        })
+        setAllRecords(rec.data.items || [])
         setTxns(t.data.items || [])
       })
       .catch(() => {
+        setSummary(null)
         setItems([]); setTotals(null); setDaily([]); setDailyTotals(null); setTxns([])
+        setGroups({ category: [], grade_type: [], variant: [], film_size: [], date: [] })
+        setAllRecords([])
       })
       .finally(() => setLoading(false))
   }
@@ -463,13 +886,40 @@ export function ProductionSummaryTab({ products }) {
     { key: 'weighed_at_source', label: 'Time Source', render: (r) => <span className="text-xs text-slate-500">{r.weighed_at_source || '—'}</span> },
   ]
 
+  const boxCols = [
+    { key: 'production_date', label: 'Date', render: (r) => <span className="tabular-nums text-xs">{r.production_date || '—'}</span> },
+    { key: 'box_number', label: 'Box', render: (r) => <span className="font-semibold tabular-nums">{r.box_number || '—'}</span> },
+    { key: 'product_name', label: 'Product (sticker PLU)', render: (r) => <span className="font-medium">{r.product_name || r.machine_plu_name || '—'}</span> },
+    { key: 'size', label: 'Size', render: (r) => r.size || '—' },
+    { key: 'category', label: 'Category', render: (r) => labelOf(r.category) },
+    { key: 'grade_type', label: 'Grade Type', render: (r) => labelOf(r.grade_type) },
+    { key: '_weights', label: 'G / T / N (kg)', render: (r) => (
+      <span className="tabular-nums text-xs whitespace-nowrap">
+        {fmtKg(r.gross_weight)} / {fmtKg(r.tare_weight)} / <b className="text-green-700">{fmtKg(r.net_weight)}</b>
+      </span>
+    )},
+    { key: 'record_status', label: 'Status', render: (r) => <RecordStatusBadge status={r.record_status} /> },
+  ]
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <StatCard label="Total Boxes" value={totals ? fmtNum(totals.total_boxes) : '—'} icon={Scale} iconClass="bg-violet-50 text-violet-600" />
-        <StatCard label="Total Gross" value={totals ? fmtWt(totals.total_gross_weight) : '—'} icon={Scale} iconClass="bg-slate-100 text-slate-600" />
-        <StatCard label="Total Net Weight" value={totals ? fmtWt(totals.total_net_weight) : '—'} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
-        <StatCard label="Production Days" value={dailyTotals ? fmtNum(dailyTotals.days) : '—'} icon={CheckCircle2} iconClass="bg-blue-50 text-blue-600" />
+        <StatCard label="Total Boxes" value={summary ? fmtNum(summary.total_boxes) : '—'} icon={Scale} iconClass="bg-violet-50 text-violet-600" />
+        <StatCard label="Total Gross" value={summary ? fmtWt(summary.total_gross_weight) : '—'} icon={Scale} iconClass="bg-slate-100 text-slate-600" />
+        <StatCard label="Total Tare" value={summary ? fmtWt(summary.total_tare_weight) : '—'} icon={Scale} iconClass="bg-amber-50 text-amber-600" />
+        <StatCard label="Total Net" value={summary ? fmtWt(summary.total_net_weight) : '—'} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
+      </div>
+
+      {summary?.note && (
+        <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
+          <Info size={16} className="mt-0.5 shrink-0" />
+          <span>{summary.note}</span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <ReadinessCard label="Ready" value={summary?.ready} tone="border-green-200 bg-green-50/70 text-green-700" />
+        <ReadinessCard label="Tare Missing" value={summary?.tare_missing} tone="border-amber-200 bg-amber-50/70 text-amber-700" />
       </div>
       <Card title="Production Summary" subtitle="Box-wise production totals by size and by date"
         actions={
@@ -512,6 +962,42 @@ export function ProductionSummaryTab({ products }) {
           )}
       </Card>
 
+      {/* Grouped views */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card title="By Grade Type" subtitle="Boxes and weights grouped by grade type">
+          {loading ? <Loading /> : groups.grade_type.length === 0
+            ? <Empty text="No data for the selected filters" />
+            : <Table columns={groupedColumns('Grade Type')} data={groups.grade_type} dense />}
+        </Card>
+        <Card title="By Category" subtitle="Boxes and weights grouped by category">
+          {loading ? <Loading /> : groups.category.length === 0
+            ? <Empty text="No data for the selected filters" />
+            : <Table columns={groupedColumns('Category')} data={groups.category} dense />}
+        </Card>
+        <Card title="By Product Variant" subtitle="Boxes and weights grouped by product variant">
+          {loading ? <Loading /> : groups.variant.length === 0
+            ? <Empty text="No data for the selected filters" />
+            : <Table columns={groupedColumns('Variant')} data={groups.variant} dense />}
+        </Card>
+        <Card title="By Film Size" subtitle="Boxes and weights grouped by film size">
+          {loading ? <Loading /> : groups.film_size.length === 0
+            ? <Empty text="No data for the selected filters" />
+            : <Table columns={groupedColumns('Film Size')} data={groups.film_size} dense />}
+        </Card>
+        <Card title="By Production Date" subtitle="Boxes and weights grouped by production date" className="lg:col-span-2">
+          {loading ? <Loading /> : groups.date.length === 0
+            ? <Empty text="No data for the selected filters" />
+            : <Table columns={groupedColumns('Production Date')} data={groups.date} dense />}
+        </Card>
+      </div>
+
+      {/* Complete box-wise records */}
+      <Card title="Complete Box-wise Production Records" subtitle="Every box in the current filter set — sticker PLU, classification and weights">
+        {loading ? <Loading /> : allRecords.length === 0
+          ? <Empty text="No production records for the selected filters" />
+          : <Table columns={boxCols} data={allRecords} keyField="id" dense />}
+      </Card>
+
       <Card title="Weighing Transactions" subtitle="Per-transaction audit with exact weighing date/time (IST) — includes PENDING and FAILED transactions">
         {loading ? <Loading /> : txns.length === 0
           ? <Empty text="No weighing transactions received yet" />
@@ -552,6 +1038,11 @@ export function TareWeightSettingsTab() {
   }
   useEffect(() => { load() }, [])
 
+  const parseWidth = (s) => {
+    const m = String(s || '').match(/\d+/)
+    return m ? Number(m[0]) : null
+  }
+
   const save = async () => {
     setFormError('')
     if (!form.size?.trim()) { setFormError('Film Size is required.'); return }
@@ -564,10 +1055,32 @@ export function TareWeightSettingsTab() {
     if (core !== null && (!Number.isInteger(core) || core <= 0)) {
       setFormError('Core Size must be a positive whole number in mm (e.g. 6, 10, 12).'); return
     }
+    const rawWidth = form.film_width_mm
+    const width = rawWidth === '' || rawWidth === null || rawWidth === undefined ? parseWidth(form.size) : Number(rawWidth)
+    if (width === null || !Number.isFinite(width) || width <= 0) {
+      setFormError('Film Width (mm) is required — enter it, or use a Film Size starting with a numeric width (e.g. 500).'); return
+    }
+    // Printing (PRK) reuses the Regular Hand Grade setting; never send it.
+    const gradeType = (form.grade_type || 'HAND').toUpperCase()
+    const category = (form.category || 'REGULAR').toUpperCase() === 'PRINTING'
+      ? 'REGULAR' : (form.category || 'REGULAR').toUpperCase()
+    const isActive = form.is_active !== false
+    // Client-side guard against duplicate effective settings. The backend also
+    // rejects these, but catching it here gives immediate feedback.
+    const dup = items.find((it) => it.id !== form.id && it.is_active !== false && isActive &&
+      String(it.grade_type || 'HAND').toUpperCase() === gradeType &&
+      String(it.category || 'REGULAR').toUpperCase() === category &&
+      Number(it.film_width_mm) === width &&
+      (it.core_size_mm ?? null) === (core ?? null))
+    if (dup) {
+      setFormError(`An active tare already exists for ${gradeType}/${category}/${width}mm/core ${core ?? 'legacy'}. Edit that setting instead.`)
+      return
+    }
     try {
       const body = {
+        grade_type: gradeType, category, film_width_mm: width,
         size: form.size.trim(), core_size_mm: core, tare_weight: tw,
-        uom: form.uom || 'kg', notes: form.notes || '',
+        uom: form.uom || 'kg', notes: form.notes || '', is_active: isActive,
       }
       if (form.id) {
         await api.patch(`/production/settings/tare-weights/${form.id}`, body)
@@ -590,6 +1103,9 @@ export function TareWeightSettingsTab() {
   }
 
   const cols = [
+    { key: 'grade_type', label: 'Grade Type', render: (r) => <span className="font-medium">{labelOf(r.grade_type)}</span> },
+    { key: 'category', label: 'Category', render: (r) => <Badge className="bg-slate-100 text-slate-600">{labelOf(r.category)}</Badge> },
+    { key: 'film_width_mm', label: 'Film Width', render: (r) => <span className="tabular-nums">{r.film_width_mm ? `${fmtNum(r.film_width_mm)} mm` : '—'}</span> },
     { key: 'size', label: 'Film Size', render: (r) => <span className="font-medium">{r.size}</span> },
     { key: 'core_size_mm', label: 'Core Size', render: (r) => <span className={r.core_size_mm ? 'font-medium' : 'text-slate-400'}>{r.core_size_mm ? `${r.core_size_mm} mm` : '—'}</span> },
     { key: 'tare_weight', label: 'Tare Weight', render: (r) => <span className="font-semibold tabular-nums">{fmtNum(r.tare_weight)} {r.uom}</span> },
@@ -598,7 +1114,7 @@ export function TareWeightSettingsTab() {
     { key: 'updated_by', label: 'Updated By', render: (r) => <span className="text-xs text-slate-500">{r.updated_by || '—'}</span> },
     ...(canManage ? [{ key: 'actions', label: '', render: (r) => (
       <div className="flex items-center gap-0.5">
-        <button onClick={() => { setForm({ id: r.id, size: r.size, core_size_mm: r.core_size_mm ?? '', tare_weight: r.tare_weight, uom: r.uom, notes: r.notes }); setFormError(''); setShowForm(true) }} className="text-slate-400 hover:text-slate-700 p-1 hover:bg-gray-100 rounded" title="Edit"><Pencil size={15} /></button>
+        <button onClick={() => { setForm({ id: r.id, grade_type: r.grade_type || 'HAND', category: r.category || 'REGULAR', film_width_mm: r.film_width_mm ?? '', size: r.size, core_size_mm: r.core_size_mm ?? '', tare_weight: r.tare_weight, uom: r.uom, notes: r.notes, is_active: r.is_active !== false }); setFormError(''); setShowForm(true) }} className="text-slate-400 hover:text-slate-700 p-1 hover:bg-gray-100 rounded" title="Edit"><Pencil size={15} /></button>
         <button onClick={() => remove(r)} className="text-slate-400 hover:text-red-600 p-1 hover:bg-red-50 rounded" title="Delete"><Trash2 size={14} /></button>
       </div>
     )}] : []),
@@ -609,12 +1125,12 @@ export function TareWeightSettingsTab() {
       <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
         <Info size={16} className="mt-0.5 shrink-0" />
         <span>
-          Configure the Less/Tare Weight for each <b>Film Size + Core Size</b> pair (S = 6 mm, M = 8 mm, L = 10 mm, XL = 12 mm). When a weighing transaction arrives, the ERP looks up both keys and calculates
-          <b> Net Weight = Gross Weight − Tare Weight</b>. The applied tare is stored on every production record, so changing these values never alters historical records. A missing pair is flagged <b>Tare Missing</b> — no zero or other core&apos;s value is ever substituted. 8 mm core values remain unconfigured until supplied.
+          Configure the Less/Tare Weight for each <b>Grade Type + Category + Film Width + Core Size</b> combination (S = 6 mm, M = 8 mm, L = 10 mm, XL = 12 mm). When a weighing transaction arrives, the ERP looks up these keys and calculates
+          <b> Net Weight = Gross Weight − Tare Weight</b>. Printing (PRK) uses the Regular Hand Grade setting — no separate PRK value. The applied tare is stored on every production record, so changing these values never alters historical records. A missing match is flagged <b>Tare Missing</b> — no zero or other value is substituted.
         </span>
       </div>
       <Card title="Tare Weight Settings" subtitle="One tare weight per Film Size + Core Size — used for Net Weight calculation"
-        actions={canManage ? <button onClick={() => { setForm({ uom: 'kg', core_size_mm: '' }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button> : null}>
+        actions={canManage ? <button onClick={() => { setForm({ uom: 'kg', core_size_mm: '', film_width_mm: '', grade_type: 'HAND', category: 'REGULAR', is_active: true }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button> : null}>
         {loading ? <Loading /> : items.length === 0
           ? <Empty text="No tare weights configured yet — records received for unconfigured sizes are flagged as Tare Missing" />
           : <Table columns={cols} data={items} keyField="id" />}
@@ -626,19 +1142,35 @@ export function TareWeightSettingsTab() {
           <button onClick={() => setShowForm(false)} className="btn btn-secondary">Cancel</button>
           <button onClick={save} className="btn btn-primary">Save</button>
         </>}>
-        <div className="grid grid-cols-1 gap-3 text-sm">
-          {formError && <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{formError}</div>}
-          <div><label className="block text-slate-500 text-xs mb-1">Film Size (mm) <span className="text-red-500">*</span></label>
-            <input value={form.size || ''} onChange={(e) => setForm({ ...form, size: e.target.value })} className="input" placeholder="e.g. 500 (printed Size — no 'mm' suffix)" /></div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+          {formError && <div className="sm:col-span-2 rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{formError}</div>}
+          <div><label className="block text-slate-500 text-xs mb-1">Grade Type</label>
+            <select value={form.grade_type || 'HAND'} onChange={(e) => setForm({ ...form, grade_type: e.target.value })} className="input w-full">
+              {MANUAL_GRADE_TYPES.map((o) => <option key={o} value={o}>{labelOf(o)}</option>)}
+            </select></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Category</label>
+            <select value={form.category || 'REGULAR'} onChange={(e) => setForm({ ...form, category: e.target.value })} className="input w-full">
+              {CATEGORY_OPTIONS.map((o) => <option key={o} value={o} disabled={o === 'PRINTING'}>{o === 'PRINTING' ? 'Printing (uses Regular)' : labelOf(o)}</option>)}
+            </select>
+            <p className="text-amber-600 text-[11px] mt-1">PRK uses Regular Hand Grade tare; do not create a duplicate PRK setting. Printing is rejected by the backend.</p></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Film Width (mm)</label>
+            <input type="number" min="1" step="1" value={form.film_width_mm ?? ''} onChange={(e) => setForm({ ...form, film_width_mm: e.target.value })} className="input" placeholder="e.g. 500 — derived from Film Size if blank" /></div>
+          <div><label className="block text-slate-500 text-xs mb-1">Film Size (original sticker text) <span className="text-red-500">*</span></label>
+            <input value={form.size || ''} onChange={(e) => setForm({ ...form, size: e.target.value })} className="input" placeholder="e.g. 500 PRK" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">Core Size (mm)</label>
-            <input type="number" min="1" step="1" value={form.core_size_mm ?? ''} onChange={(e) => setForm({ ...form, core_size_mm: e.target.value })} className="input" placeholder="6 / 10 / 12 — leave blank for legacy settings" />
-            <p className="text-slate-400 text-[11px] mt-1">Derived from the product suffix (S=6, M=8, L=10, XL=12). 8 mm tare data is pending — do not invent a value.</p></div>
+            <input type="number" min="1" step="1" value={form.core_size_mm ?? ''} onChange={(e) => setForm({ ...form, core_size_mm: e.target.value })} className="input" placeholder="6 / 10 / 12 — leave blank for legacy settings" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">Tare Weight (kg) <span className="text-red-500">*</span></label>
             <input type="number" min="0" step="0.001" value={form.tare_weight ?? ''} onChange={(e) => setForm({ ...form, tare_weight: e.target.value })} className="input" placeholder="e.g. 5" /></div>
           <div><label className="block text-slate-500 text-xs mb-1">UOM</label>
             <input value={form.uom || 'kg'} onChange={(e) => setForm({ ...form, uom: e.target.value })} className="input" /></div>
-          <div><label className="block text-slate-500 text-xs mb-1">Notes</label>
+          <div><label className="block text-slate-500 text-xs mb-1">Status</label>
+            <select value={form.is_active === false ? 'inactive' : 'active'} onChange={(e) => setForm({ ...form, is_active: e.target.value === 'active' })} className="input w-full">
+              <option value="active">Active</option>
+              <option value="inactive">Inactive</option>
+            </select></div>
+          <div className="sm:col-span-2"><label className="block text-slate-500 text-xs mb-1">Notes</label>
             <textarea value={form.notes || ''} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="input" rows={2} /></div>
+          <div className="sm:col-span-2 text-[11px] text-slate-400">Duplicate effective settings (same Grade Type / Category / Film Width / Core Size) are not allowed.</div>
         </div>
       </Modal>
     </div>
@@ -670,6 +1202,10 @@ export function MachineIntegrationTab() {
   const [simResult, setSimResult] = useState(null)
   const [receiverBusy, setReceiverBusy] = useState(false)
   const [receiverMsg, setReceiverMsg] = useState('')
+  const [failedTxns, setFailedTxns] = useState([])
+  const [retryPreview, setRetryPreview] = useState(null)
+  const [retryBusy, setRetryBusy] = useState(false)
+  const [retryError, setRetryError] = useState('')
 
   // Status-only poll keeps the receiver card live without reloading the inbox.
   const loadStatus = useCallback(() => api.get('/production/machine/status')
@@ -688,12 +1224,14 @@ export function MachineIntegrationTab() {
     return Promise.all([
       loadStatus(),
       api.get('/production/machine/transactions', { params: { page_size: 10 } }),
+      api.get('/production/machine/transactions', { params: { status: 'FAILED', page_size: 500 } }),
     ])
-      .then(([, t]) => {
+      .then(([, t, f]) => {
         setTxns(t.data.items || [])
         setTxnTotal(t.data.total || 0)
+        setFailedTxns((f.data.items || []).filter((r) => r.status === 'FAILED'))
       })
-      .catch(() => { setTxns([]); setTxnTotal(0) })
+      .catch(() => { setTxns([]); setTxnTotal(0); setFailedTxns([]) })
       .finally(() => setLoading(false))
   }, [loadStatus])
 
@@ -744,6 +1282,21 @@ export function MachineIntegrationTab() {
     }
   }
 
+  // Dry-run only — the retry-failed endpoint is never called with dry_run=false.
+  const previewRetry = async () => {
+    setRetryBusy(true)
+    setRetryError('')
+    setRetryPreview(null)
+    try {
+      const r = await api.post('/production/machine/transactions/retry-failed', null, { params: { dry_run: true } })
+      setRetryPreview(r.data || {})
+    } catch (e) {
+      setRetryError(e.response?.data?.detail || e.message)
+    } finally {
+      setRetryBusy(false)
+    }
+  }
+
   const conn = status?.connection
   const counters = status?.counters || {}
   const receiver = status?.receiver || null
@@ -778,6 +1331,22 @@ export function MachineIntegrationTab() {
     { key: 'status', label: 'Status', render: (r) => <Badge className={TXN_CLASS[r.status] || 'bg-slate-100 text-slate-600'} dot>{r.status}</Badge> },
     { key: 'error_message', label: 'Error / Note', render: (r) => <span className="text-xs text-slate-500">{r.error_message || (r.duplicate_count ? `Repeated ${r.duplicate_count}×` : '—')}</span> },
   ]
+
+  const failedCols = [
+    { key: 'id', label: 'ID', render: (r) => <span className="tabular-nums text-xs">{r.id ?? '—'}</span> },
+    { key: 'transaction_uid', label: 'UID', render: (r) => <span className="font-mono text-xs">{r.transaction_uid || '—'}</span> },
+    { key: 'box_number', label: 'Box', render: (r) => r.box_number || '—' },
+    { key: 'status', label: 'Status', render: (r) => <Badge className={TXN_CLASS[r.status] || 'bg-red-100 text-red-600'} dot>{r.status || '—'}</Badge> },
+    { key: 'error_message', label: 'Error', render: (r) => <span className="text-xs text-slate-500 max-w-[16rem] truncate block" title={r.error_message || ''}>{r.error_message || '—'}</span> },
+    { key: '_hint', label: 'Classification', render: (r) => <span className="text-xs text-slate-600">{friendlyFailure(r.error_message)}</span> },
+  ]
+
+  const previewSummary = retryPreview ? Object.entries(retryPreview)
+    .filter(([, v]) => v !== null && typeof v !== 'object')
+    .map(([k, v]) => ({ label: k.replace(/_/g, ' '), value: String(v) })) : []
+  const previewLists = retryPreview ? Object.entries(retryPreview)
+    .filter(([, v]) => Array.isArray(v))
+    .map(([k, v]) => ({ label: k.replace(/_/g, ' '), value: `${v.length} item(s)` })) : []
 
   return (
     <div className="space-y-4">
@@ -1055,10 +1624,39 @@ export function MachineIntegrationTab() {
           : <Table columns={txnCols} data={txns} keyField="id" dense />}
       </Card>
 
+      {/* Failed transaction retry — preview only */}
+      <Card title="Failed Transaction Retry" subtitle="Review failed weighing transactions and preview a retry (dry run)"
+        actions={<button onClick={previewRetry} disabled={retryBusy} className="btn btn-secondary"><RotateCcw size={15} /> {retryBusy ? 'Previewing…' : 'Preview Retry'}</button>}>
+        <div className="space-y-3">
+          <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 text-xs flex items-start gap-2">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+            <span>Preview is a <b>dry run</b> — no data is changed. An actual retry requires approval and is not triggered here.</span>
+          </div>
+          {loading ? <Loading /> : failedTxns.length === 0
+            ? <Empty text="No failed transactions" />
+            : <Table columns={failedCols} data={failedTxns} keyField="id" dense />}
+          {retryError && <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">{retryError}</div>}
+          {retryPreview && (
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs">
+              <div className="font-semibold text-slate-700 mb-2 flex items-center gap-1.5"><Info size={13} /> Retry preview (dry run — no changes applied)</div>
+              {previewSummary.length === 0 && previewLists.length === 0
+                ? <div className="text-slate-500">Preview returned no summary fields.</div>
+                : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {[...previewSummary, ...previewLists].map((e, i) => (
+                      <div key={`${e.label}-${i}`}><span className="text-slate-500 block capitalize">{e.label}</span><b className="tabular-nums">{e.value}</b></div>
+                    ))}
+                  </div>
+                )}
+            </div>
+          )}
+        </div>
+      </Card>
+
       <div className="rounded-lg bg-slate-50 border border-slate-200 px-4 py-3 text-xs text-slate-600">
         <b>Live-mode checklist:</b> set the converter serial side to <b>9600 8-N-1</b>, flow control <b>None</b>, RFC2217 <b>off</b>; TCP Client → <b>192.168.0.201:8234</b>,
         PackLen <b>400</b>, Short Connection disabled, heartbeat None. The ERP host needs a static IP and firewall rule for <b>8234</b>.
-        Apply the prepared tare migration, create the common <b>STRETCH FILM</b> item, and leave <b>8 mm</b> tare unconfigured until its value is supplied.
+        Verify the common Stretch Film product mapping (Product ID 412), then apply the prepared tare migration only after approval. Preview the 107-record recalculation and 16 failed retries as dry runs before any production change; never invent a tare for an unconfigured width/core pair.
       </div>
     </div>
   )
