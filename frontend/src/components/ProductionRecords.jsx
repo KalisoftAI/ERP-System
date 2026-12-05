@@ -458,7 +458,7 @@ export function ProductionRecordsTab({ products }) {
         <StatCard label="Total Net Weight" value={summary ? fmtWt(summary.total_net_weight) : '—'} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
       </div>
 
-      {summary?.note && (
+      {summary?.tare_missing_count > 0 && summary?.note && (
         <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
           <Info size={16} className="mt-0.5 shrink-0" />
           <span>{summary.note}</span>
@@ -910,7 +910,7 @@ export function ProductionSummaryTab({ products }) {
         <StatCard label="Total Net" value={summary ? fmtWt(summary.total_net_weight) : '—'} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
       </div>
 
-      {summary?.note && (
+      {summary?.tare_missing_count > 0 && summary?.note && (
         <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
           <Info size={16} className="mt-0.5 shrink-0" />
           <span>{summary.note}</span>

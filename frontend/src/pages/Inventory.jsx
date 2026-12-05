@@ -19,11 +19,17 @@ const today = () => new Date().toISOString().slice(0, 10)
 
 const blankLine = () => ({ product_id: '', description: '', item_code: '', quantity: '' })
 
+// Backend /inventory caps page_size at 500 (Query le=500). Fetch all filtered
+// rows in 500-row chunks, then paginate in the UI so every row is reachable.
+const STOCK_PAGE_SIZE = 500
+
 export default function Inventory() {
   const [tab, setTab] = useState('stock')
 
   // ---- stock tab state ----
-  const [items, setItems] = useState([])
+  const [allItems, setAllItems] = useState([])   // all filtered rows
+  const [page, setPage] = useState(1)
+  const [stockTotal, setStockTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('')
@@ -61,21 +67,47 @@ export default function Inventory() {
   const [stockForm, setStockForm] = useState(null)
   const [stockDetail, setStockDetail] = useState(null)
 
-  const loadStock = () => {
-    setLoading(true)
-    api.get('/inventory', { params: { search, category, status, plant_id: plantId || undefined } })
-      .then((res) => setItems(res.data.items))
-      .catch(() => setItems([]))
-      .finally(() => setLoading(false))
+  // Backend filters all rows in Python, then paginates. Fetch every filtered
+  // row in 500-row chunks so the UI can page over the complete result set.
+  const fetchAllInventory = async (extra = {}) => {
+    const base = { ...extra, page_size: STOCK_PAGE_SIZE }
+    const first = await api.get('/inventory', { params: { ...base, page: 1 } })
+    const total = first.data.total || 0
+    const pages = Math.max(1, Math.ceil(total / STOCK_PAGE_SIZE))
+    let rows = [...(first.data.items || [])]
+    if (pages > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: pages - 1 }, (_, i) =>
+          api.get('/inventory', { params: { ...base, page: i + 2 } }))
+      )
+      rest.forEach((r) => { rows = rows.concat(r.data.items || []) })
+    }
+    return { rows, total }
   }
 
-  const loadInvIndex = () => {
-    api.get('/inventory', { params: { page_size: 500 } })
-      .then((r) => {
-        const idx = {}
-        ;(r.data.items || []).forEach((i) => { idx[`${i.product_id}:${i.plant_id ?? ''}`] = Number(i.current_stock) || 0 })
-        setInvIndex(idx)
-      }).catch(() => {})
+  const loadStock = async () => {
+    setLoading(true)
+    try {
+      const { rows, total } = await fetchAllInventory({
+        search, category, status, plant_id: plantId || undefined,
+      })
+      setAllItems(rows)
+      setStockTotal(total)
+    } catch {
+      setAllItems([])
+      setStockTotal(0)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const loadInvIndex = async () => {
+    try {
+      const { rows } = await fetchAllInventory()
+      const idx = {}
+      rows.forEach((i) => { idx[`${i.product_id}:${i.plant_id ?? ''}`] = Number(i.current_stock) || 0 })
+      setInvIndex(idx)
+    } catch { /* index is best-effort */ }
   }
 
   const afterStockMutated = () => {
@@ -176,8 +208,8 @@ export default function Inventory() {
       .then((r) => setHistoryTotal(r.data.total || 0)).catch(() => {})
   }
 
-  useEffect(() => { loadStock() }, [])
   useEffect(() => { const t = setTimeout(loadStock, 300); return () => clearTimeout(t) }, [search, category, status, plantId])
+  useEffect(() => { setPage(1) }, [search, category, status, plantId])
 
   useEffect(() => {
     api.get('/inventory/locations').then((r) => setLocations(r.data.items || [])).catch(() => {})
@@ -198,11 +230,13 @@ export default function Inventory() {
   }
   const dispOptions = locations.filter((l) => l.id != null)
 
-  // ---- stock tab derived ----
-  const ok = items.filter((i) => i.status === 'OK').length
-  const low = items.filter((i) => i.status === 'LOW').length
-  const out = items.filter((i) => i.status === 'OUT_OF_STOCK').length
-  const totalStock = items.reduce((s, i) => s + (Number(i.current_stock) || 0), 0)
+  // ---- stock tab derived (stats over ALL filtered rows, not just one page) ----
+  const ok = allItems.filter((i) => i.status === 'OK').length
+  const low = allItems.filter((i) => i.status === 'LOW').length
+  const out = allItems.filter((i) => i.status === 'OUT_OF_STOCK').length
+  const totalStock = allItems.reduce((s, i) => s + (Number(i.current_stock) || 0), 0)
+  const totalPages = Math.max(1, Math.ceil(allItems.length / STOCK_PAGE_SIZE))
+  const items = allItems.slice((page - 1) * STOCK_PAGE_SIZE, page * STOCK_PAGE_SIZE)
 
   const stockColumns = [
     { key: 'model', label: 'Product', render: (r) => <span className="font-medium">{r.product?.model}</span> },
@@ -381,7 +415,7 @@ export default function Inventory() {
   ]
 
   const transferTabs = [
-    { key: 'stock', label: 'Stock', icon: <Warehouse size={14} className="mr-1" />, count: items.length },
+    { key: 'stock', label: 'Stock', icon: <Warehouse size={14} className="mr-1" />, count: stockTotal },
     { key: 'transfers', label: 'Transfers', icon: <ArrowLeftRight size={14} className="mr-1" />, count: transfersTotal },
     { key: 'dispatch', label: 'Dispatch History', icon: <History size={14} className="mr-1" />, count: historyTotal },
   ]
@@ -401,7 +435,7 @@ export default function Inventory() {
 
       {tab === 'stock' && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
-          <StatCard label="Stock Lines" value={items.length} icon={Package} iconClass="bg-amber-50 text-amber-600" />
+          <StatCard label="Stock Lines" value={stockTotal} icon={Package} iconClass="bg-amber-50 text-amber-600" />
           <StatCard label="Healthy" value={ok} icon={CheckCircle2} iconClass="bg-green-50 text-green-600" valueClass="text-green-600" />
           <StatCard label="Low Stock" value={low} icon={AlertTriangle} iconClass="bg-amber-50 text-amber-600" valueClass="text-amber-600" />
           <StatCard label="Out of Stock" value={out} icon={AlertTriangle} iconClass="bg-red-50 text-red-600" valueClass="text-red-600" />
@@ -437,7 +471,20 @@ export default function Inventory() {
             </select>
           </div>
         }>
-          {loading ? <Loading /> : items.length === 0 ? <Empty /> : <Table columns={stockColumns} data={items} keyField="id" stickyColumns={['model']} dense />}
+          {loading ? <Loading /> : allItems.length === 0 ? <Empty /> : (
+            <>
+              <Table columns={stockColumns} data={items} keyField="id" stickyColumns={['model']} dense />
+              <div className="flex items-center justify-between gap-3 mt-4 text-sm text-slate-500">
+                <span>Page {page} of {totalPages} · {stockTotal} stock line(s)</span>
+                <div className="flex gap-2">
+                  <button type="button" className="btn btn-secondary" disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button>
+                  <button type="button" className="btn btn-secondary" disabled={page >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>Next</button>
+                </div>
+              </div>
+            </>
+          )}
         </Card>
       )}
 
