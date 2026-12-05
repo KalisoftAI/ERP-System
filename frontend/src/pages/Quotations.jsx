@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Copy, Download, Edit3, Eye, FileText, Filter, History, Mail, Plus,
-  Printer, RefreshCw, Search, Send, Share2, Trash2, X,
+  RefreshCw, Search, Send, Share2, Trash2, X,
 } from 'lucide-react'
 import api, { downloadFile } from '../lib/api'
 import { Badge, Card, Empty, ErrorState, Loading, Modal, PageHeader, SearchSelect, SectionHeader, StatCard } from '../components/ui'
@@ -606,7 +606,15 @@ export default function Quotations() {
     }
   }
 
-  const downloadPdf = (q) => downloadFile(`/reports/quotations/${q.id}/pdf`)
+  const downloadPdf = (q, includeTax = true) => {
+    const mode = includeTax ? 'with_tax' : 'without_tax'
+    const safe = (q.quotation_no || String(q.id)).replace(/[^a-zA-Z0-9-_]/g, '')
+    // Cache-buster so a browser/proxy cannot reuse a previous PDF response.
+    return downloadFile(
+      `/reports/quotations/${q.id}/pdf?include_tax=${includeTax ? 'true' : 'false'}&_ts=${Date.now()}`,
+      `quotation_${safe}_rev${q.revision}_${mode}.pdf`,
+    )
+  }
 
   const buildShareText = (q) => {
     const lines = (q.lines || []).map((l, i) => `${i + 1}. ${l.description} | Qty: ${fmtNum(l.quantity)} ${l.uom || ''} | Price: ₹${fmtNum(l.price)} | Amount: ₹${fmtNum(l.amount)}${l.tax_percent != null ? ' | Tax: ' + fmtNum(l.tax_percent) + '%' : ''}`).join('\n')
@@ -743,7 +751,8 @@ export default function Quotations() {
               </div>
               <div className="flex items-center gap-2 flex-wrap">
                 <button onClick={() => openPreview(detail)} className="btn btn-secondary"><Eye size={14} /> Preview</button>
-                <button onClick={() => downloadPdf(detail)} className="btn btn-secondary"><Printer size={14} /> PDF</button>
+                <button onClick={() => downloadPdf(detail, true)} className="btn btn-secondary"><Download size={14} /> Download PDF – With Tax</button>
+                <button onClick={() => downloadPdf(detail, false)} className="btn btn-secondary"><Download size={14} /> Download PDF – Without Tax</button>
                 <button onClick={() => openEmail(detail)} className="btn btn-secondary"><Mail size={14} /> Email</button>
                 <button onClick={() => shareQuotation(detail)} className="btn btn-secondary"><Share2 size={14} /> Share</button>
                 <button onClick={() => openHistory(detail)} className="btn btn-secondary"><History size={14} /> History</button>
