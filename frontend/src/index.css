@@ -526,3 +526,200 @@ textarea:focus-visible {
 
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+/* ---------- Packaging List: scanner + mobile-first box rows ---------- */
+/* Animated sweep inside the camera scan guide (purely decorative). */
+@keyframes pl-scan-sweep {
+  0%   { transform: translateY(-110%); }
+  100% { transform: translateY(110%); }
+}
+.scan-sweep {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 35%;
+  background: linear-gradient(to bottom, rgba(52, 211, 153, 0), rgba(52, 211, 153, 0.22), rgba(52, 211, 153, 0));
+  border-bottom: 2px solid rgba(52, 211, 153, 0.85);
+  animation: pl-scan-sweep 1.8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-sweep { animation: none; }
+}
+
+/* ---------- Compact one-row box weights (New/Edit form + Detail modal) ----
+   Every entry stays a single horizontal row at every width: Sr, Gross WT,
+   Less, Net WT and actions all in one line. Fixed table layout keeps columns
+   aligned and guarantees the table never exceeds its container. Both tables
+   share one DOM tree, so focus refs and Enter-navigation still work. */
+.pl-compact {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.pl-compact col.pl-c-sr { width: 26px; }
+.pl-compact col.pl-c-gross { width: 27%; }
+.pl-compact col.pl-c-less { width: 21%; }
+.pl-compact col.pl-c-net { width: 21%; }
+.pl-compact col.pl-c-act { width: 66px; }
+.pl-compact th,
+.pl-compact td {
+  padding: 2px 2px;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.pl-compact thead th {
+  padding-top: 5px;
+  padding-bottom: 5px;
+  font-size: 10px;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.pl-compact tbody tr { border-top: 1px solid #f1f5f9; }
+.pl-compact tbody tr:first-child { border-top: 0; }
+.pl-compact tbody td { height: 40px; }
+.pl-compact td:first-child {
+  position: relative;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* Override the global tall number-input rule for these compact cells only. */
+.pl-compact .pl-input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  min-height: 34px;
+  padding: 2px 2px;
+  font-size: 11px;
+  line-height: 1.2;
+  letter-spacing: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid #d7d9de;
+  border-radius: 6px;
+  background: #fff;
+  color: #0f172a;
+  -moz-appearance: textfield;
+}
+.pl-compact .pl-input:focus {
+  outline: none;
+  border-color: #f5b83d;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
+}
+.pl-compact .pl-input::-webkit-outer-spin-button,
+.pl-compact .pl-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pl-compact .pl-input-custom { background: #fffbeb; color: #b45309; }
+.pl-compact .pl-input-error { border-color: #f87171; }
+.pl-compact .pl-net {
+  text-align: right;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #1e293b;
+}
+/* Tiny corner marker instead of an inline badge: keeps Sr. No. readable even
+   for three-digit serials inside the narrow first column. */
+.pl-compact .pl-scan-dot {
+  position: absolute;
+  top: 3px;
+  right: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: #3b82f6;
+}
+.pl-compact .pl-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.pl-compact .pl-act-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 6px;
+  color: #94a3b8;
+}
+
+/* Detail modal: read-only values, totals row and the inline "+ Add" row. */
+.pl-compact .pl-val {
+  text-align: right;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #334155;
+}
+.pl-compact tfoot tr { border-top: 1px solid #cbd5e1; }
+.pl-compact tfoot tr:first-child { background: #f8fafc; font-weight: 600; }
+.pl-compact tfoot tr:last-child { border-top-style: dashed; background: #f8fafc; }
+.pl-compact tfoot td { height: 40px; }
+.pl-compact .pl-add-btn {
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #fff;
+  cursor: pointer;
+}
+.pl-compact .pl-add-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.pl-compact .pl-add-btn svg { width: 12px; height: 12px; flex: 0 0 auto; }
+.pl-compact .pl-empty {
+  text-align: center;
+  color: #94a3b8;
+  height: 40px;
+}
+
+@media (min-width: 640px) {
+  .pl-compact col.pl-c-sr { width: 34px; }
+  .pl-compact col.pl-c-act { width: 80px; }
+  .pl-compact th,
+  .pl-compact td { padding: 3px 8px; }
+  .pl-compact thead th { font-size: 11px; }
+  .pl-compact tbody td { height: 38px; }
+  .pl-compact td:first-child { font-size: 12.5px; }
+  .pl-compact .pl-input {
+    height: 32px;
+    min-height: 32px;
+    padding: 3px 8px;
+    font-size: 12.5px;
+  }
+  .pl-compact .pl-net,
+  .pl-compact .pl-val { font-size: 12.5px; }
+  .pl-compact .pl-act-btn { width: 32px; height: 32px; }
+  .pl-compact tfoot td,
+  .pl-compact .pl-empty { height: 38px; }
+  .pl-compact .pl-add-btn {
+    height: 32px;
+    min-height: 32px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .pl-compact .pl-add-btn svg { width: 14px; height: 14px; }
+}
