@@ -426,6 +426,44 @@ def post_record_to_inventory(db: Session, record: ProductionRecord) -> StockMove
 # ---------------------------------------------------------------------------
 # Main ingestion pipeline
 # ---------------------------------------------------------------------------
+def find_box_conflict(
+    db: Session,
+    *,
+    product_id: int,
+    production_date,
+    box_number: str,
+    size: str,
+    core_size_mm: int | None = None,
+    batch_remark: str = "",
+) -> ProductionRecord | None:
+    """Return the existing ProductionRecord for the SAME physical box, if any.
+
+    Box counters restart for every production batch/run, and all Stretch Film
+    variants (S/M/L/XL) resolve to ONE Product Master row. Therefore
+    ``product_id + date + size + box_number`` is NOT a unique box identity: it
+    falsely rejects (a) a new batch reusing box numbers on the same day and
+    (b) a different core-size variant of the same product on the same day.
+
+    The identity also includes the printed Batch No (stored in ``remark``) and
+    the core size. A genuine re-delivery / reprint of one sticker has all of
+    these identical, so it is still rejected. Used by both ingestion and the
+    retry dry-run so the preview always matches real behaviour.
+    """
+    batch = (batch_remark or "").strip()
+    stmt = select(ProductionRecord).where(
+        ProductionRecord.product_id == product_id,
+        ProductionRecord.production_date == production_date,
+        ProductionRecord.box_number == box_number,
+        func.lower(func.replace(ProductionRecord.size, " ", "")) == normalize_size(size),
+        func.coalesce(ProductionRecord.remark, "") == batch,
+    )
+    if core_size_mm is None:
+        stmt = stmt.where(ProductionRecord.core_size_mm.is_(None))
+    else:
+        stmt = stmt.where(ProductionRecord.core_size_mm == core_size_mm)
+    return db.scalars(stmt).first()
+
+
 def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_name: str):
     """Create the ProductionRecord for a validated transaction and post stock.
 
@@ -438,24 +476,35 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
     if product is None:
         raise ValueError("Product is required — provide product_id or a product/model name")
 
-    # Unique box safeguard: same product + size + date + box number is a
-    # genuine data conflict (box counters reset per run) and needs review.
-    # Size compare uses lower(replace(size,' ','')) == normalize_size (stored
-    # sizes are whitespace-collapsed at capture time).
-    dup = db.scalars(
-        select(ProductionRecord).where(
-            ProductionRecord.product_id == product.id,
-            ProductionRecord.production_date == payload.production_date,
-            ProductionRecord.box_number == payload.box_number,
-            func.lower(func.replace(ProductionRecord.size, " ", ""))
-                == normalize_size(payload.size),
-        )
-    ).first()
+    # Original machine PLU and category metadata are the authoritative
+    # operator-facing values; Product ID stays the common master. These are
+    # resolved BEFORE the box check because they are part of box identity.
+    raw = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+    sticker_plu = str(raw.get("product") or raw.get("product_name") or "").strip()
+    width, category, display_size = parse_sticker_size(raw.get("size") or "")
+    grade_type = derive_grade_type(raw)
+    core_size_mm = normalize_core_size(raw.get("core_size_mm"))
+    if core_size_mm is None:
+        # Derive from printed suffix (S/M/L/XL); never guess from film width.
+        core_size_mm = derive_core_size_mm(sticker_plu)
+
+    # Unique box safeguard. A box counter restarts per batch/run and all
+    # Stretch Film variants share one product master, so batch + core are part
+    # of the identity. Genuine re-deliveries are still rejected.
+    dup = find_box_conflict(
+        db,
+        product_id=product.id,
+        production_date=payload.production_date,
+        box_number=payload.box_number,
+        size=payload.size,
+        core_size_mm=core_size_mm,
+        batch_remark=payload.remark or "",
+    )
     if dup:
         raise BoxConflictError(
             f"Box number '{payload.box_number}' is already recorded for "
             f"'{product.model}' size '{payload.size}' on {payload.production_date} "
-            f"(production record #{dup.id})"
+            f"in batch '{payload.remark or ''}' (production record #{dup.id})"
         )
 
     # Barcode safeguard (the DB unique index on barcode is the final guard).
@@ -468,17 +517,6 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
                 f"Barcode '{payload.barcode}' is already recorded "
                 f"(production record #{existing_bc.id})"
             )
-
-    # Original machine PLU and category metadata are the authoritative
-    # operator-facing values; Product ID stays the common master.
-    raw = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
-    sticker_plu = str(raw.get("product") or raw.get("product_name") or "").strip()
-    width, category, display_size = parse_sticker_size(raw.get("size") or "")
-    grade_type = derive_grade_type(raw)
-    core_size_mm = normalize_core_size(raw.get("core_size_mm"))
-    if core_size_mm is None:
-        # Derive from printed suffix (S/M/L/XL); never guess from film width.
-        core_size_mm = derive_core_size_mm(sticker_plu)
 
     key_label = (
         f"size '{display_size}' / category {category} / grade {grade_type}"
@@ -1178,14 +1216,15 @@ def retry_failed_transaction(
         if "missing_product_mapping" not in " ".join(reasons):
             reasons.append("missing_product_mapping")
     else:
-        conflict = db.scalars(
-            select(ProductionRecord).where(
-                ProductionRecord.product_id == product.id,
-                ProductionRecord.production_date == payload.production_date,
-                ProductionRecord.box_number == payload.box_number,
-                func.lower(func.replace(ProductionRecord.size, " ", "")) == normalize_size(display_size),
-            )
-        ).first()
+        conflict = find_box_conflict(
+            db,
+            product_id=product.id,
+            production_date=payload.production_date,
+            box_number=payload.box_number,
+            size=display_size,
+            core_size_mm=core,
+            batch_remark=payload.remark or "",
+        )
         if conflict:
             reasons.append(f"box_conflict_record={conflict.id}")
 
