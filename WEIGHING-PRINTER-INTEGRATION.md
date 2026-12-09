@@ -385,3 +385,18 @@ Phase 7  Rollout + SOP + support   W6-W7  [                  #####]
 5. Build the edge agent: read, stabilize, POST, print, ack, retry.
 6. Add operator screen and reprint/audit.
 7. UAT against approved division, then SOP and rollout.
+
+---
+
+## 13. USB hardware observed and GCP migration link
+
+Local USB/PnP scan (2026-12-09) on the bridge host confirmed **FTDI USB Serial Port (COM3,
+VID_0403+PID_6001)** and **USB-SERIAL CH340 (COM4, VID_1A86+PID_7523)** adapters, three AMD
+USB 3.10 xHCI controllers, three USB 3.0 root hubs, and Realtek Bluetooth/Wi-Fi USB devices.
+The serial adapters report `Status = Unknown` — verify with a loopback test and
+`bridge/check_connection.ps1` before assigning either to the indicator.
+
+Full details, the `/production/machine/*` API contract, and the secured layer-wise GCP
+migration roadmap are in **[HARDWARE-USB-GCP-MIGRATION-ROADMAP.md](./HARDWARE-USB-GCP-MIGRATION-ROADMAP.md)**.
+The implemented machine API lives on `feat/hardware-rs232-api`; the `/devices`, `/weighments`
+and `/print-jobs` names in section 7 above remain a proposed design.

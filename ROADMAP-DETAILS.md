@@ -3,6 +3,8 @@
 > Companion to `ROADMAP.md`. Branch: `feature/quote-pdf-vci-packaging-roadmap` (**local only, no push** — `master` is deployed).
 >
 > Guardrails: logo file is **read-only** (byte-for-byte copy for backend embedding, never edited); catalog files get **required changes only**; all new code follows existing FastAPI + SQLAlchemy 2.0 + React patterns.
+>
+> Companion: **[HARDWARE-USB-GCP-MIGRATION-ROADMAP.md](./HARDWARE-USB-GCP-MIGRATION-ROADMAP.md)** covers USB hardware detection, the `/production/machine/*` API, and the secured layer-wise GCP migration roadmap.
 
 ---
 
