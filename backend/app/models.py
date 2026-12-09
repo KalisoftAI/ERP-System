@@ -1287,8 +1287,12 @@ class TareWeightSetting(Base):
 
     __tablename__ = "tare_weight_settings"
     __table_args__ = (
-        UniqueConstraint("size", "core_size_mm",
-                         name="uq_tare_weight_settings_size_core"),
+        # Uniqueness is grade-aware: (grade_type, category, film_width_mm,
+        # core_size_mm) for active rows with a known width. The legacy
+        # UniqueConstraint on (size, core_size_mm) was retired by migration
+        # 2026_12_09_tare_effective_scope.py; keeping it here would re-introduce
+        # the rule on freshly created databases, where a Machine/Maxion/SP row
+        # legitimately reuses the same printed size text as a Hand Grade row.
         Index(
             "uq_tare_weight_settings_effective_active",
             "grade_type", "category", "film_width_mm", "core_size_mm",

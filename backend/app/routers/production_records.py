@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from ..auth import CurrentUser, AllStaff, ManagerOrAdmin
 from ..config import settings
@@ -193,6 +194,37 @@ def _serialize_setting(s: TareWeightSetting) -> dict:
     }
 
 
+
+def _legacy_size_core_conflict(db, size, core, *, exclude_id=None):
+    """Find a row sharing the legacy (size, core_size_mm) key.
+
+    The legacy UniqueConstraint on ("size", "core_size_mm") predates the
+    grade_type/category columns. A Machine/Maxion/SP row reusing the same
+    printed size text as a Hand Grade row passes the grade-aware duplicate
+    check but violates the legacy constraint, which previously surfaced as an
+    unhandled HTTP 500 instead of a clear 409.
+    """
+    stmt = select(TareWeightSetting).where(TareWeightSetting.size == size)
+    if core is None:
+        stmt = stmt.where(TareWeightSetting.core_size_mm.is_(None))
+    else:
+        stmt = stmt.where(TareWeightSetting.core_size_mm == core)
+    if exclude_id is not None:
+        stmt = stmt.where(TareWeightSetting.id != exclude_id)
+    return db.scalars(stmt).first()
+
+
+def _legacy_conflict_message(row, size, core):
+    return (
+        f"A tare setting with Film Size '{size}' / core "
+        f"{core if core is not None else 'legacy'} already exists as "
+        f"{(row.grade_type or 'HAND')}/{(row.category or 'REGULAR')} "
+        f"(id {row.id}, tare {row.tare_weight:g} kg). Use a distinct Film Size "
+        f"text such as '500 MACHINE' - the numeric width is still parsed from "
+        f"the leading number - or apply the approved migration that removes "
+        f"the legacy (size, core_size_mm) uniqueness constraint."
+    )
+
 def _apply_filters(stmt, *, search, product_id, size, grade, date_from, date_to,
                    sync_status, record_status, category="", grade_type="", variant=""):
     if search:
@@ -278,6 +310,12 @@ def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depend
                 f"{body.category}/{effective_width}mm/core {core}"
             ),
         )
+    legacy = _legacy_size_core_conflict(db, original_size, core)
+    if legacy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_legacy_conflict_message(legacy, original_size, core),
+        )
     s = TareWeightSetting(
         size=original_size,
         core_size_mm=core,
@@ -291,7 +329,18 @@ def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depend
         updated_by=user.full_name or user.username,
     )
     db.add(s)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Tare setting conflicts with an existing row "
+                "(grade/category/width/core or size/core). Use a distinct Film "
+                "Size text for a different grade/category variant."
+            ),
+        )
     db.refresh(s)
     write_audit(db, user, "CREATE", "tare_weight_settings", s.id,
                 f"Tare weight {s.tare_weight:g} {s.uom} for {s.grade_type}/"
@@ -336,6 +385,12 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
                 f"{effective_category}/{effective_width}mm/core {effective_core}"
             ),
         )
+    legacy = _legacy_size_core_conflict(db, original_size, effective_core, exclude_id=s.id)
+    if legacy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_legacy_conflict_message(legacy, original_size, effective_core),
+        )
     data["grade_type"] = effective_grade
     data["category"] = effective_category
     data["film_width_mm"] = effective_width
@@ -343,7 +398,14 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
         if value is not None and hasattr(s, key):
             setattr(s, key, " ".join(value.split()).strip() if key == "size" else value)
     s.updated_by = user.full_name or user.username
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Tare setting conflicts with an existing row (size/core or effective key)."
+        )
     db.refresh(s)
     write_audit(db, user, "UPDATE", "tare_weight_settings", s.id,
                 f"Updated tare weight for {s.grade_type}/{s.category}/"
