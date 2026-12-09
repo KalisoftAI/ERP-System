@@ -82,3 +82,22 @@ Apply the same guard to the `/assets` mount if it ever switches to a custom hand
 - Report/download filenames sanitized (`safe_name` alnum filter)
 - Audit log on create/update/delete/login/email actions
 - Email service never logs credentials; TLS enabled
+
+---
+
+## Layered GCP migration (roadmap)
+
+See **[HARDWARE-USB-GCP-MIGRATION-ROADMAP.md](./HARDWARE-USB-GCP-MIGRATION-ROADMAP.md)** for the
+full layer diagrams, architecture components, environment gates and file-path index.
+
+| Layer | Control focus | Current gap |
+|-------|---------------|-------------|
+| L7 Supply chain | Pinned deps, Artifact Registry scan, `pip-audit` | Scanning not automated |
+| L6 Observability | JSON logs, `audit_logs`, GCS archive | Alerts on queue `DEAD` / `DEVICE_ERROR` not wired |
+| L5 Data | Cloud SQL private IP, Secret Manager, backups | HIGH-1 JWT secret still env-based |
+| L4 Runtime | Non-root, docs off, CORS explicit, upload cap | HIGH-2 SPA path traversal, M2–M5 open |
+| L3 Identity | IAP / authenticated Cloud Run, least-priv SA | `--allow-unauthenticated`, M1, M7 open |
+| L2 Network | VPC access, Cloud Armor, gateway IP/MAC binding | No perimeter rules yet |
+| L1 Edge | FTDI serial, `PARSER_MODE=raw`, `DRY_RUN=true`, retry queue | Serial port and USR TCP port unconfirmed |
+
+Both HIGH findings must be closed before any staging or production promotion.

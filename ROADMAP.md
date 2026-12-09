@@ -78,3 +78,17 @@ Read the ERP-V1 directory, get full context, and build the required features:
 | 1 | Quote PDF + Email | ☐ Not started | — |
 | 2 | VCI Packaging Doc | ☐ Not started | — |
 | 3 | SOPs (human review) | ☐ Not started | — |
+| 4 | Hardware/USB + secured GCP migration roadmap | ◐ Documentation drafted | — |
+
+---
+
+## 6. Hardware, Custom API & Secured GCP Migration
+
+Companion spec: **[HARDWARE-USB-GCP-MIGRATION-ROADMAP.md](./HARDWARE-USB-GCP-MIGRATION-ROADMAP.md)**
+
+- USB/PnP hardware observed on the local bridge host (FTDI COM3, CH340 COM4, USR gateway).
+- Custom hardware API surface: `/production/machine/*` on `feat/hardware-rs232-api`
+  (not yet on deployed `master`).
+- Secured, layer-wise GCP environment progression: local → dev → staging → prod with
+  explicit gates, architecture components, and ASCII diagrams.
+- Security HIGH findings in `SECURITY-REVIEW.md` are prerequisites before staging/prod.
