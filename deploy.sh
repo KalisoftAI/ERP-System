@@ -87,16 +87,11 @@ else
 fi
 
 echo ""
-echo "=== 4b/6  Locating JWT secret ==="
-JWT_SECRET="${JWT_SECRET:-}"
+echo "=== 4b/6  Ensuring JWT secret exists (injected via Secret Manager) ==="
 JWT_SECRET_NAME="${JWT_SECRET_SECRET:-kalika-jwt-secret}"
-if [[ -z "$JWT_SECRET" ]] && gcloud secrets describe "$JWT_SECRET_NAME" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  JWT_SECRET="$(gcloud secrets versions access latest --secret="$JWT_SECRET_NAME" --project="${PROJECT_ID}")"
-fi
-if [[ -z "$JWT_SECRET" ]]; then
-  echo "✗ JWT_SECRET not set. Create a secret first, then re-run:"
+if ! gcloud secrets describe "$JWT_SECRET_NAME" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  echo "✗ JWT secret '${JWT_SECRET_NAME}' not found. Create it first, then re-run:"
   echo "    echo -n '$(openssl rand -hex 32)' | gcloud secrets create ${JWT_SECRET_NAME} --replication-policy=automatic --data-file=- --project=${PROJECT_ID}"
-  echo "  You can also export JWT_SECRET=<value> and re-run."
   exit 1
 fi
 
@@ -133,7 +128,6 @@ gcloud run deploy "$SERVICE" \
 CLOUD_SQL_DB_NAME=${CLOUD_SQL_DB_NAME},\
 CLOUD_SQL_DB_USER=${CLOUD_SQL_DB_USER},\
 CLOUD_SQL_CONNECTION_NAME=${CLOUD_SQL_CONNECTION},\
-JWT_SECRET=${JWT_SECRET},\
 DB_SECRET=${DB_SECRET},\
 REPORT_DIR=/app/reports,\
 GCS_BUCKET=kalisoftai-datahub,\
@@ -148,7 +142,7 @@ GCS_LOG_UPLOAD_INTERVAL_SECONDS=60,\
 MAIL_ENABLED=${MAIL_ENABLED},\
 MAIL_USERNAME=${MAIL_USERNAME:-kalikaenterprises@gmail.com},\
 MAIL_FROM=${MAIL_FROM:-kalikaenterprises@gmail.com}" \
-  --set-secrets="CLOUD_SQL_DB_PASS=$DB_SECRET:latest${MAIL_SECRET_ARG}"
+  --set-secrets="CLOUD_SQL_DB_PASS=$DB_SECRET:latest,JWT_SECRET=$JWT_SECRET_NAME:latest${MAIL_SECRET_ARG}"
 
 # Give Cloud Run's default compute service account SQL Client + storage read roles
 RUNNER_SA="$(gcloud run services describe "$SERVICE" --region="${REGION}" --project="${PROJECT_ID}" --format='value(spec.template.spec.serviceAccountName)')"

@@ -16,6 +16,7 @@ Business rules implemented here:
 import csv
 import io
 import json
+import logging
 from datetime import date, datetime
 from typing import Annotated
 
@@ -38,6 +39,7 @@ from ..services import machine_integration as mi
 from ..services import weighing_service as ws
 
 router = APIRouter(prefix="/production", tags=["production-records"])
+logger = logging.getLogger("kalika")
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +392,13 @@ def receive_machine_heartbeat(
         poll_interval_seconds=body.poll_interval_seconds,
         diagnostics_generated_at=body.diagnostics_generated_at,
     )
+    logger.info("machine.heartbeat.received", extra={
+        "event": "machine.heartbeat.received",
+        "component": "machine",
+        "device_id": body.device_id,
+        "barcode": body.last_barcode,
+        "parser_status": body.parser_mode,
+    })
     return mi.serialize_connection(conn)
 
 
@@ -414,6 +423,15 @@ def receive_machine_frame(
     db.add(frame)
     db.commit()
     db.refresh(frame)
+    logger.info("machine.frame.received", extra={
+        "event": "machine.frame.received",
+        "component": "machine",
+        "device_id": body.device_id,
+        "machine_id": body.machine_id,
+        "barcode": body.barcode,
+        "transaction_id": body.transaction_id,
+        "parser_status": body.parser_status,
+    })
     return _serialize_frame(frame)
 
 
@@ -464,8 +482,16 @@ def receive_machine_transaction(body: WeighingTransactionIn,
     """
     conn = mi.get_or_create_connection(db)
     result = ws.ingest_weighing_transaction(db, body, source=ws.SOURCE_MACHINE,
-                                            user_name=user.full_name or user.username)
+                                             user_name=user.full_name or user.username)
     mi.mark_seen(db, conn)
+    logger.info("machine.transaction.received", extra={
+        "event": "machine.transaction.received",
+        "component": "machine",
+        "barcode": body.barcode,
+        "transaction_id": body.transaction_id,
+        "machine_id": body.machine_id,
+        "parser_status": "PARSED",
+    })
     out = {
         "status": result["status"],
         "duplicate": result["duplicate"],

@@ -108,13 +108,18 @@ class GCSLogUploader:
         )
 
     def object_prefix(self) -> str:
+        prefix = "/".join(
+            _safe_segment(part)
+            for part in str(self.config.gcs_log_prefix).split("/")
+            if part
+        )
         parts = [
-            self.config.gcs_log_prefix,
+            prefix,
             "weighing",
-            self.config.weighing_environment,
-            self.config.device_id,
+            _safe_segment(self.config.weighing_environment),
+            _safe_segment(self.config.device_id),
         ]
-        return "/".join(_safe_segment(part) for part in parts if part)
+        return "/".join(part for part in parts if part)
 
     def _run(self) -> None:
         while not self._stop.wait(max(self.config.gcs_upload_interval_seconds, 1.0)):

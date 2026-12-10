@@ -26,9 +26,9 @@ Guardrails (unchanged from the existing docs):
 - `master` is deployed; this branch contains **documentation only** — no code or schema changes.
 - Never commit `.env`, tokens, passwords, or service-account JSON. Use Secret Manager.
 - The Kalika logo (`frontend/public/kalika-logo.jpeg`) is read-only.
-- The hardware API currently lives on `feat/hardware-rs232-api`; `master` does **not** contain
-  `backend/app/routers/production_records.py`. Promoting the API to a deployed environment
-  requires a reviewed merge/PR, not just a deploy of `master`.
+- The hardware API was ported from `feat/hardware-rs232-api` into this branch; deployed `master`
+  still does **not** contain `backend/app/routers/production_records.py`. Promoting the API to a
+  deployed environment requires a reviewed merge/PR, not just a deploy of `master`.
 
 ---
 
@@ -317,7 +317,7 @@ staging/prod migration are **not** done. This branch records the plan only.
 | `backend/requirements.txt` | Pinned Python dependencies |
 | `backend/tests/*.py` | Existing pytest suites |
 
-### 8.3 Hardware API + bridge (on `feat/hardware-rs232-api`; not on master)
+### 8.3 Hardware API + bridge (ported from `feat/hardware-rs232-api`; not on deployed `master`)
 
 | Path | Role |
 |------|------|
@@ -349,7 +349,96 @@ git diff --name-only master...HEAD              # files changed by this branch
 
 ---
 
-## 9. Open decisions
+## 9. USB barcode hardware and the current pipeline
+
+The attached USB hardware is **not** consumed directly by the cloud ERP. The confirmed
+barcode path is a serial frame from the indicator/gateway; a USB keyboard-wedge scanner
+would need a separate reader on the edge host and is **not** implemented.
+
+```
+ USB barcode scanner (HID, unconfirmed) --typed digits--> edge host
+              OR scanner -> indicator RS232 -> USR-TCP232-302 (TCP Server)
+                                      |
+                                      v
+                    Windows bridge: FrameBuffer -> parser (raw/regex/simulation)
+                    allowed fields include: barcode, size, box_number,
+                    gross_weight, transaction_id, machine_id
+                                      |
+                                      v
+                    SQLite retry queue -> POST /production/machine/transactions
+                                      |
+                                      v
+                    validation -> dedupe (transaction_id, then barcode)
+                    -> tare snapshot -> net = gross - tare
+                    -> ProductionRecord -> inventory (NET once per box)
+                                      |
+                        +-------------+--------------+
+                        v                            v
+              machine_frames / txn inbox      JSONL logs -> GCS
+              /machine-bridge UI              (audit trail, no secrets)
+```
+
+Pipeline rules:
+
+- The bridge never invents product, batch, lot, tare or net values.
+- `transaction_id` is the dedupe anchor; the barcode is the fallback anchor.
+- Duplicate transactions/barcodes never create duplicate records or stock.
+- First live shift stays `PARSER_MODE=raw` and `DRY_RUN=true` until a real frame is approved.
+
+---
+
+## 10. API and UI changes implemented on this branch
+
+| Area | Change | Files |
+|------|--------|-------|
+| Machine API | Ported 4 commits: receiving endpoints, dedupe/tare/net service, models, schemas, tests | `backend/app/routers/production_records.py`, `backend/app/services/{machine_integration,weighing_service}.py`, `backend/app/models.py`, `backend/app/schemas.py`, `backend/tests/test_production_records.py` |
+| Router registration | `production_records.router` included **before** `production.router` so static `/production/machine/*` paths win | `backend/app/main.py` |
+| Durable API logging | Startup/shutdown GCS uploader, HTTP request middleware, barcode/transaction detail fields | `backend/app/logging_setup.py`, `backend/app/main.py`, `backend/app/config.py` |
+| Security | JWT secret via Secret Manager only; production default-secret guard; SPA path-traversal guard | `deploy.sh`, `backend/app/main.py` |
+| GCS deploy config | `APP_ENV`, `LOG_DIR`, `GCS_LOG_*` env vars and `roles/storage.objectAdmin` for the Cloud Run SA | `deploy.sh` |
+| Operator UI | `/machine-bridge` route + nav entry and health/inbox/raw-frame screen | `frontend/src/App.jsx`, `frontend/src/components/Layout.jsx`, `frontend/src/pages/MachineBridge.jsx` |
+| Edge bridge | TCP client/server/simulation, parser, SQLite queue, JSONL + GCS uploader, Windows scripts | `bridge/*` |
+| Local pre-deploy | Credential-free readiness check (routes, log fields, pipeline tests, GCS path) | `backend/scripts/predeploy_check.py` |
+| Review gate | Human review tracker + continuous learning log | `REVIEW-LEARNING-LOG.md` |
+
+---
+
+## 11. GCS log storage contract
+
+Both processes emit newline-delimited JSON and upload on a background thread. Uploads are
+disabled locally and enabled in staging/prod; the Cloud Run and bridge service accounts need
+`roles/storage.objectAdmin` on bucket `kalisoftai-datahub`.
+
+| Producer | Object pattern | Key fields |
+|----------|----------------|------------|
+| Bridge | `gs://kalisoftai-datahub/Kalika_inventory/Logs/weighing/<environment>/<device_id>/YYYY/MM/DD/bridge.jsonl` | `timestamp`, `level`, `component`, `event`, `device_id`, `host`, `port`, `connection_id`, `sequence`, `correlation_id`, `barcode`, `transaction_id`, `gross_weight`, `parser_status`, `health_status` |
+| ERP API | `gs://kalisoftai-datahub/Kalika_inventory/Logs/api/<APP_ENV>/YYYY/MM/DD/kalika-erp.jsonl` | `timestamp`, `event`, `request_id`, `http_method`, `http_path`, `http_status`, `duration_ms`, `user_id`, `user_role`, `medium`, `intent`, `barcode`, `transaction_id`, `device_id`, `machine_id`, `parser_status`, `gcs_object` |
+
+Machine events written by the API: `machine.heartbeat.received`, `machine.frame.received`,
+`machine.transaction.received` — each carries the barcode/transaction id captured from the
+frame. Tokens, passwords and full environment dumps are never logged.
+
+Enable locally without GCP credentials (object path is verified, not uploaded):
+
+```powershell
+python backend/scripts/predeploy_check.py
+```
+
+---
+
+## 12. Local pre-deploy and human review
+
+- Pre-deploy uses a temporary SQLite `DATABASE_URL`, `DEBUG=true`, a test-only `JWT_SECRET`,
+  and `GCS_LOG_UPLOAD_ENABLED=false` — no credentials, no cloud writes.
+- Gate: `git diff --check` → `npm run lint --prefix frontend` → pipeline pytest →
+  `predeploy_check.py` → human diff review.
+- Every increment is tracked `DRAFT → IN_REVIEW → APPROVED` in
+  **[REVIEW-LEARNING-LOG.md](./REVIEW-LEARNING-LOG.md)**; this branch is held for review
+  and is **not** pushed after the code changes.
+
+---
+
+## 13. Open decisions
 
 - Which USB-serial port is the real indicator feed: COM3 (FTDI, preferred) or COM4 (CH340)?
 - Actual USR TCP Server Local Port Number (9000 is only a placeholder).

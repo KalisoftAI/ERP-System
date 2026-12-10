@@ -28,6 +28,12 @@ _LOG_FIELDS = (
     "user_class",
     "error_code",
     "error_message",
+    "barcode",
+    "transaction_id",
+    "device_id",
+    "machine_id",
+    "parser_status",
+    "gcs_object",
 )
 _uploader: "GCSLogUploader | None" = None
 
@@ -113,8 +119,13 @@ class GCSLogUploader:
         )
 
     def object_prefix(self) -> str:
-        parts = [settings.GCS_LOG_PREFIX, "api", settings.APP_ENV]
-        return "/".join(_safe_segment(part) for part in parts if part)
+        prefix = "/".join(
+            _safe_segment(part)
+            for part in str(settings.GCS_LOG_PREFIX).split("/")
+            if part
+        )
+        parts = [prefix, "api", _safe_segment(settings.APP_ENV)]
+        return "/".join(part for part in parts if part)
 
     def _run(self) -> None:
         while not self._stop.wait(max(settings.GCS_LOG_UPLOAD_INTERVAL_SECONDS, 1)):
