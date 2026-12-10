@@ -121,6 +121,8 @@ class BridgeConfig:
     device_mac: str
     device_host: str
     device_port: int | None
+    device_com_port: str
+    scanner_interface: str
     device_bind_host: str
     device_bind_port: int | None
     device_baudrate: str
@@ -191,6 +193,8 @@ class BridgeConfig:
             device_mac=_text("DEVICE_MAC", default="D4:AD:20:DB:E8:C9").upper(),
             device_host=_text("DEVICE_HOST", default="192.168.0.7"),
             device_port=_int("DEVICE_PORT", errors=errors),
+            device_com_port=_text("DEVICE_COM_PORT"),
+            scanner_interface=_text("SCANNER_INTERFACE", "SCANNER_TYPE"),
             device_bind_host=_text("DEVICE_BIND_HOST", default="0.0.0.0"),
             device_bind_port=_int("DEVICE_BIND_PORT", errors=errors),
             device_baudrate=_text("DEVICE_BAUDRATE", "DEVICE_SERIAL_BAUD_RATE").upper(),

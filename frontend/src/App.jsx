@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import Login from './pages/Login'
+import SsoCallback from './pages/SsoCallback'
 import Layout from './components/Layout'
 import Dashboard from './pages/Dashboard'
 import RawMaterials from './pages/RawMaterials'
@@ -41,6 +42,7 @@ function App() {
       <AuthProvider>
         <Routes>
           <Route path="/login" element={<Login />} />
+          <Route path="/auth/callback" element={<SsoCallback />} />
           <Route
             path="/"
             element={

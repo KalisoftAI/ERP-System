@@ -119,6 +119,7 @@ export default function MachineBridge() {
               <div className="flex justify-between gap-4"><span className="text-slate-500">Gross weight</span><span>{lastFrame?.gross_weight ?? config.last_gross_weight ?? '-'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">Transaction</span><span className="font-mono">{lastFrame?.transaction_id || lastTransaction?.transaction_uid || '-'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">ERP result</span><Badge className={statusClass(lastTransaction?.status)}>{lastTransaction?.status || '-'}</Badge></div>
+              <div className="flex justify-between gap-4"><span className="text-slate-500">Raw HEX</span><span className="max-w-xs truncate font-mono text-xs" title={lastFrame?.raw_hex || ''}>{lastFrame?.raw_hex || '-'}</span></div>
               <div className="pt-2 border-t border-gray-100 break-all font-mono text-xs text-slate-500">{lastFrame?.raw_text || 'No raw frame received yet'}</div>
               {(connection.last_error || lastFrame?.error_message || lastTransaction?.error_message) && (
                 <div className="flex items-start gap-2 rounded-lg bg-red-50 text-red-700 px-3 py-2 text-xs">
@@ -138,6 +139,8 @@ export default function MachineBridge() {
               <div className="flex justify-between gap-4"><span className="text-slate-500">Device MAC</span><span className="font-mono">{config.device_mac || '-'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">Gateway IP</span><span className="font-mono">{config.device_host || '-'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">TCP port</span><span className="font-mono">{config.device_port || '-'}</span></div>
+              <div className="flex justify-between gap-4"><span className="text-slate-500">COM port</span><span className="font-mono">{config.com_port || '-'}</span></div>
+              <div className="flex justify-between gap-4"><span className="text-slate-500">Scanner interface</span><span>{config.scanner_interface || 'UNCONFIRMED'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">Parser mode</span><span>{config.parser_mode || '-'}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">Dry run</span><span>{String(config.dry_run ?? '-')}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-500">GCS upload</span><span>{String(config.gcs_upload_enabled ?? '-')}</span></div>
@@ -205,7 +208,7 @@ export default function MachineBridge() {
             frames.length ? (
               <div className="overflow-x-auto">
                 <table className="table">
-                  <thead><tr><th>Time</th><th>Status</th><th>Barcode</th><th>Weight</th><th>Transaction</th><th>Raw Frame</th></tr></thead>
+                  <thead><tr><th>Time</th><th>Status</th><th>Barcode</th><th>Weight</th><th>Transaction</th><th>Raw HEX</th><th>Raw Frame</th></tr></thead>
                   <tbody>
                     {frames.map((frame) => (
                       <tr key={frame.id}>
@@ -214,6 +217,7 @@ export default function MachineBridge() {
                         <td className="font-mono">{frame.barcode || '-'}</td>
                         <td>{frame.gross_weight ?? '-'}</td>
                         <td className="font-mono text-xs">{frame.transaction_id || '-'}</td>
+                        <td className="max-w-xs break-all font-mono text-xs text-slate-500">{frame.raw_hex || '-'}</td>
                         <td className="max-w-md break-all font-mono text-xs text-slate-500">{frame.error_message || frame.raw_text || frame.raw_hex}</td>
                       </tr>
                     ))}

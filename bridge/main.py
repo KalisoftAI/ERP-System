@@ -414,6 +414,8 @@ class BridgeApp:
                 "device_mac": self.config.device_mac,
                 "device_host": self.config.device_host,
                 "device_port": self.config.device_port or 0,
+                "com_port": self.config.device_com_port,
+                "scanner_interface": self.config.scanner_interface,
                 "parser_mode": self.config.parser_mode,
                 "dry_run": self.config.dry_run,
                 "gcs_upload_enabled": self.config.gcs_upload_enabled,

@@ -101,3 +101,8 @@ full layer diagrams, architecture components, environment gates and file-path in
 | L1 Edge | FTDI serial, `PARSER_MODE=raw`, `DRY_RUN=true`, retry queue | Serial port and USR TCP port unconfirmed |
 
 Both HIGH findings must be closed before any staging or production promotion.
+
+**Implemented in this branch (local pre-deploy):** Google OIDC SSO with pre-provisioned users,
+login lockout, password policy, prod docs disabled, explicit CORS, 10 MB upload guard, and
+user security fields. Full details and test evidence: **[AUTH-SSO-SECURITY.md](./AUTH-SSO-SECURITY.md)**.
+Real Google token exchange and Cloud Run/IAM verification remain pending.

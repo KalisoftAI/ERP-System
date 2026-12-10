@@ -217,6 +217,8 @@ def device_config_summary(config: BridgeConfig) -> dict:
         "device_mac": config.device_mac,
         "host": config.device_host,
         "port": config.device_port or 0,
+        "com_port": config.device_com_port or "UNCONFIRMED",
+        "scanner_interface": config.scanner_interface or "UNCONFIRMED",
         "serial": {
             "baudrate": config.device_baudrate or "UNSET",
             "bytesize": config.device_bytesize or "UNSET",

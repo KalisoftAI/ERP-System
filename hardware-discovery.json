@@ -1,0 +1,95 @@
+{
+  "schema_version": "1.0",
+  "generated_at_utc": "2026-12-10T03:34:38.7161288Z",
+  "host": {
+    "computer_name": "DESKTOP-O30AT1L",
+    "os": "Microsoft Windows NT 10.0.26300.0",
+    "shell": "Windows PowerShell 5.1"
+  },
+  "methods": [
+    "Get-CimInstance Win32_PnPEntity",
+    "Get-PnpDevice -Class HIDClass|Keyboard|Mouse|Ports",
+    "Get-PnpDeviceProperty DEVPKEY_Device_DriverDesc",
+    "Get-CimInstance Win32_SerialPort",
+    "Get-ItemProperty HKLM:\\HARDWARE\\DEVICEMAP\\SERIALCOMM",
+    "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\**\\Device Parameters",
+    "System.IO.Ports.SerialPort::GetPortNames()",
+    "System.IO.Ports.SerialPort.Open + ReadByte (6 s probe at 9600,8,N,1)"
+  ],
+  "usb_devices": [
+    {"name": "Realtek Bluetooth Adapter", "manufacturer": "Realtek Semiconductor Corp.", "status": "OK", "service": "BTHUSB", "pnp_id": "USB\\VID_0BDA&PID_C820&MI_00\\7&1D92DF5B&1&0000"},
+    {"name": "USB Composite Device", "manufacturer": "(Standard USB Host Controller)", "status": "OK", "service": "usbccgp", "pnp_id": "USB\\VID_0BDA&PID_C820\\123456"},
+    {"name": "USB Root Hub (USB 3.0)", "manufacturer": "(Standard USB HUBs)", "status": "OK", "service": "USBHUB3", "pnp_id": "USB\\ROOT_HUB30\\5&1E744741&0&0"},
+    {"name": "USB Root Hub (USB 3.0)", "manufacturer": "(Standard USB HUBs)", "status": "OK", "service": "USBHUB3", "pnp_id": "USB\\ROOT_HUB30\\5&852DE91&0&0"},
+    {"name": "Realtek 8821CU Wireless LAN 802.11ac USB NIC", "manufacturer": "Realtek Semiconductor Corp.", "status": "OK", "service": "RtlWlanu", "pnp_id": "USB\\VID_0BDA&PID_C820&MI_02\\7&1D92DF5B&1&0002"},
+    {"name": "USB Input Device", "manufacturer": "(Standard system devices)", "status": "OK", "service": "HidUsb", "pnp_id": "USB\\VID_10C4&PID_0005\\6&103A2AC2&0&2"},
+    {"name": "USB Composite Device", "manufacturer": "(Standard USB Host Controller)", "status": "OK", "service": "usbccgp", "pnp_id": "USB\\VID_1A2C&PID_2124\\6&103A2AC2&0&1"},
+    {"name": "USB Input Device", "manufacturer": "(Standard system devices)", "status": "OK", "service": "HidUsb", "pnp_id": "USB\\VID_0483&PID_0011\\6&2BA4AEC4&0&9"},
+    {"name": "USB Input Device", "manufacturer": "(Standard system devices)", "status": "OK", "service": "HidUsb", "pnp_id": "USB\\VID_1A2C&PID_2124&MI_00\\7&32F5606D&0&0000"},
+    {"name": "USB Root Hub (USB 3.0)", "manufacturer": "(Standard USB HUBs)", "status": "OK", "service": "USBHUB3", "pnp_id": "USB\\ROOT_HUB30\\5&48D5B1C&0&0"},
+    {"name": "USB Input Device", "manufacturer": "(Standard system devices)", "status": "OK", "service": "HidUsb", "pnp_id": "USB\\VID_1A2C&PID_2124&MI_01\\7&32F5606D&0&0001"}
+  ],
+  "usb_controllers": [
+    {"name": "AMD USB 3.10 eXtensible Host Controller - 1.10 (Microsoft)", "manufacturer": "Generic USB xHCI Host Controller", "status": "OK", "count": 3}
+  ],
+  "serial_ports": [
+    {"name": "USB Serial Port (COM3)", "status": "Unknown", "problem": 45, "driver": "USB Serial Port", "instance_id": "FTDIBUS\\VID_0403+PID_6001+FTB6SPL3A\\0000", "vid_pid": "0403:6001", "vendor": "FTDI"},
+    {"name": "Communications Port (COM1)", "status": "OK", "problem": 0, "driver": "Communications Port", "instance_id": "ACPI\\PNP0501\\0", "vid_pid": null, "vendor": null},
+    {"name": "USB-SERIAL CH340 (COM4)", "status": "Unknown", "problem": 45, "driver": "USB-SERIAL CH340", "instance_id": "USB\\VID_1A86&PID_7523\\6&2BA4AEC4&0&9", "vid_pid": "1A86:7523", "vendor": "WCH/CH340"}
+  ],
+  "system_available_ports": ["COM1"],
+  "serialcomm_map": {"\\Device\\Serial0": "COM1"},
+  "stored_serial_settings": {
+    "result": "no baud/parity/data-bits/stop-bits values present in Device Parameters registry keys for FTDI or CH340",
+    "paths_checked": [
+      "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\FTDIBUS\\VID_0403+PID_6001+FTB6SPL3A\\0000\\Device Parameters",
+      "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_0403&PID_6001\\FTB6SPL3\\Device Parameters",
+      "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_1A86&PID_7523\\6&2ba4aec4&0&9\\Device Parameters"
+    ]
+  },
+  "serial_capture_attempts": [
+    {"port": "COM3", "probe_settings": "9600,8,N,1", "opened": false, "error": "System.Management.Automation.MethodInvocationException: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM3' does not exist.\"", "bytes_read": 0, "utc_window": "2026-12-10T03:2xZ"},
+    {"port": "COM4", "probe_settings": "9600,8,N,1", "opened": false, "error": "System.Management.Automation.MethodInvocationException: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM4' does not exist.\"", "bytes_read": 0, "utc_window": "2026-12-10T03:2xZ"}
+  ],
+  "hid_keyboard_candidates": [
+    {"name": "HID Keyboard Device", "status": "Unknown", "instance_id": "HID\\VID_413C&PID_2113&MI_00&COL00\\...", "vid_pid": "413C:2113"},
+    {"name": "HID Keyboard Device", "status": "OK", "instance_id": "HID\\VID_0483&PID_0011\\7&202CFFBB&0&0000", "vid_pid": "0483:0011"},
+    {"name": "HID Keyboard Device", "status": "Unknown", "instance_id": "HID\\VID_1A2C&PID_2124&MI_00\\...", "vid_pid": "1A2C:2124"},
+    {"name": "HID Keyboard Device", "status": "OK", "instance_id": "HID\\VID_1A2C&PID_2124&MI_00\\8&3399F412&0&0000", "vid_pid": "1A2C:2124"}
+  ],
+  "barcode_scanner": {
+    "interface": "unconfirmed",
+    "evidence": "No device identifies as a barcode scanner. HID keyboard devices and stale USB-serial ports exist, but no scanner VID/PID was confirmed and no scan was captured.",
+    "captured_scans": [],
+    "reason_no_samples": "COM3/COM4 are stale (problem 45) and SerialPort.GetPortNames() reports only COM1; HID keyboard input requires an operator scan session with a keydown hook, which was not performed."
+  },
+  "active_baud_rate": {
+    "confirmed": false,
+    "evidence": "No stored baud rate in registry; no openable COM3/COM4; no serial bytes received. 9600,8,N,1 was only a probe setting, not an active setting."
+  },
+  "gateway_probe_2026_12_10": {
+    "ip": "192.168.0.7",
+    "icmp": "TTL expired in transit from 203.192.198.237",
+    "arp_entry": false,
+    "local_192_168_adapter": false,
+    "tcp_ports_probed": [23, 80, 443, 1024, 5000, 8000, 9000, 10001, 20000],
+    "open_ports": [],
+    "actual_port": null,
+    "note": "No port assumed; DEVICE_PORT remains empty."
+  },
+  "manual_configuration_options": {
+    "classification": "configuration barcode options from a manual, NOT active settings or product scans",
+    "baud_rates": [4800, 9600, 19200, 38400, 57600, 115200],
+    "keyboard_layouts": ["USA", "UK", "French"],
+    "suffixes": ["Enter", "Enter+LineFeed", "Cancel"],
+    "symbologies": ["Code39", "EAN-8", "EAN-13", "UPC-A", "UPC-E", "Code93", "Code128",
+      "Codabar", "Interleaved2of5", "Industrial25", "MSI", "Plessey", "Code11",
+      "Matrix2of5", "Postcode25", "Aviation25", "GS1-Omni", "GS1-Limited"]
+  },
+  "reference_document_note": "HARDWARE-BARCODE-DISCOVERY.md does not exist; evidence is in HARDWARE-DISCOVERY.md, hardware-evidence.txt and hardware-scan-results.txt.",
+  "gcs": {
+    "bucket": "gs://kalisoftai-datahub",
+    "adc_project": "gen-lang-client-0132243782",
+    "verification": "pending"
+  }
+}

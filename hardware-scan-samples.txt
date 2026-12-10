@@ -1,0 +1,44 @@
+BARCODE / SERIAL SCAN SAMPLES
+Generated: 2026-12-10T03:2x-03:34Z on DESKTOP-O30AT1L
+
+RESULT: NO REAL SCAN SAMPLES WERE CAPTURED.
+
+This file intentionally contains no fabricated HEX, ASCII, delimiters, suffixes,
+frame lengths or timestamps. A real device did not produce any bytes.
+
+=== Attempt 1: COM3 (FTDI, VID_0403+PID_6001) ===
+Probe settings: 9600 baud, 8 data bits, no parity, 1 stop bit (PROBE ONLY — not an active setting)
+Duration: 6 s, ReadByte with 500 ms timeout
+Outcome: Open failed — "The port 'COM3' does not exist."
+Bytes read: 0
+Raw HEX: <none>
+Raw ASCII: <none>
+Delimiter/suffix observed: <none>
+Frame length observed: <none>
+
+=== Attempt 2: COM4 (CH340, VID_1A86&PID_7523) ===
+Probe settings: 9600 baud, 8 data bits, no parity, 1 stop bit (PROBE ONLY — not an active setting)
+Duration: 6 s, ReadByte with 500 ms timeout
+Outcome: Open failed — "The port 'COM4' does not exist."
+Bytes read: 0
+Raw HEX: <none>
+Raw ASCII: <none>
+Delimiter/suffix observed: <none>
+Frame length observed: <none>
+
+=== HID keyboard wedge ===
+No device identifies as a barcode scanner. HID Keyboard Devices were observed
+(VID_413C:2113, VID_0483:0011, VID_1A2C:2124), but no operator scan was performed
+and no keydown hook was run. Therefore no keystroke/scan evidence exists.
+
+=== Required operator session to produce real samples ===
+1. Connect the actual barcode device and record VID/PID + interface (HID or serial).
+2. Start the capture tool before scanning.
+3. Scan: (a) one known barcode, (b) the same barcode twice, (c) a partial/aborted scan,
+   (d) disconnect/reconnect if serial.
+4. Save the tool's JSONL output; it will contain UTC timestamp, raw HEX, ASCII,
+   delimiter, suffix and frame length per event.
+5. Approve FRAME_REGEX / FIELD_MAP only after those samples are reviewed by a human.
+
+Until then: PARSER_MODE=raw, DRY_RUN=true. Simulated frames are labelled SIMULATION
+and must never be presented as hardware evidence.

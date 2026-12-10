@@ -31,13 +31,16 @@ class UserOut(ORMModel):
     role: UserRole
     is_active: bool
     created_at: datetime
+    auth_provider: str = "password"
+    last_login_at: Optional[datetime] = None
+    sso_subject: Optional[str] = None
 
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=80)
     email: str = Field(max_length=160)
     full_name: str = Field(default="", max_length=160)
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=10, max_length=128)
     role: UserRole = UserRole.viewer
 
 
@@ -57,6 +60,17 @@ class TokenOut(BaseModel):
     # hard-coding them (seconds). 0 = not configured.
     expires_in: int = 0
     inactivity_seconds: int = 0
+    provider: str = "password"
+
+
+class SsoUrlOut(BaseModel):
+    url: str
+    state: str
+
+
+class SsoCallbackIn(BaseModel):
+    code: str = Field(min_length=1, max_length=2048)
+    state: str = Field(min_length=1, max_length=2048)
 
 
 # ------------------------- Master -------------------------
@@ -1539,6 +1553,8 @@ class MachineHeartbeatIn(BaseModel):
     device_mac: str = Field(default="", max_length=30)
     device_host: str = Field(default="", max_length=120)
     device_port: int = Field(default=0, ge=0, le=65535)
+    com_port: Optional[str] = Field(default=None, max_length=40)
+    scanner_interface: Optional[str] = Field(default=None, max_length=40)
     parser_mode: str = Field(default="", max_length=30)
     dry_run: Optional[bool] = None
     gcs_upload_enabled: Optional[bool] = None

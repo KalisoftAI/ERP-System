@@ -20,12 +20,21 @@ export function AuthProvider({ children }) {
     return session.getUser()
   })
 
-  const login = useCallback(async (username, password) => {
-    const { data } = await api.post('/auth/login', { username, password })
+  const acceptSession = useCallback((data) => {
     session.setSession(data.access_token, data.user, (data.inactivity_seconds || 0) * 1000)
     setUser(data.user)
     return data.user
   }, [])
+
+  const login = useCallback(async (username, password) => {
+    const { data } = await api.post('/auth/login', { username, password })
+    return acceptSession(data)
+  }, [acceptSession])
+
+  const loginWithSso = useCallback(async (code, state) => {
+    const { data } = await api.post('/auth/sso/callback', { code, state })
+    return acceptSession(data)
+  }, [acceptSession])
 
   const logout = useCallback(() => {
     // Best-effort server-side audit; the client session is cleared regardless
@@ -94,7 +103,7 @@ export function AuthProvider({ children }) {
   }, [])
 
   return (
-    <AuthContext.Provider value={{ user, login, logout }}>
+    <AuthContext.Provider value={{ user, login, loginWithSso, logout }}>
       {children}
     </AuthContext.Provider>
   )

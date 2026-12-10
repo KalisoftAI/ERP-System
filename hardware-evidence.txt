@@ -1,0 +1,81 @@
+RAW HARDWARE DISCOVERY EVIDENCE
+Captured: 2026-12-10T03:2x-03:34Z on DESKTOP-O30AT1L
+All entries below are command output. No readings were generated or inferred.
+
+=== [USB_AND_BUS] ===
+[
+    {"Name":"Realtek Bluetooth Adapter","Manufacturer":"Realtek Semiconductor Corp.","Status":"OK","ConfigManagerErrorCode":0,"Service":"BTHUSB","PNPDeviceID":"USB\\VID_0BDA&PID_C820&MI_00\\7&1D92DF5B&1&0000"},
+    {"Name":"USB Composite Device","Manufacturer":"(Standard USB Host Controller)","Status":"OK","ConfigManagerErrorCode":0,"Service":"usbccgp","PNPDeviceID":"USB\\VID_0BDA&PID_C820\\123456"},
+    {"Name":"USB Root Hub (USB 3.0)","Manufacturer":"(Standard USB HUBs)","Status":"OK","ConfigManagerErrorCode":0,"Service":"USBHUB3","PNPDeviceID":"USB\\ROOT_HUB30\\5&1E744741&0&0"},
+    {"Name":"USB Root Hub (USB 3.0)","Manufacturer":"(Standard USB HUBs)","Status":"OK","ConfigManagerErrorCode":0,"Service":"USBHUB3","PNPDeviceID":"USB\\ROOT_HUB30\\5&852DE91&0&0"},
+    {"Name":"Realtek 8821CU Wireless LAN 802.11ac USB NIC","Manufacturer":"Realtek Semiconductor Corp.","Status":"OK","ConfigManagerErrorCode":0,"Service":"RtlWlanu","PNPDeviceID":"USB\\VID_0BDA&PID_C820&MI_02\\7&1D92DF5B&1&0002"},
+    {"Name":"USB Input Device","Manufacturer":"(Standard system devices)","Status":"OK","ConfigManagerErrorCode":0,"Service":"HidUsb","PNPDeviceID":"USB\\VID_10C4&PID_0005\\6&103A2AC2&0&2"},
+    {"Name":"USB Composite Device","Manufacturer":"(Standard USB Host Controller)","Status":"OK","ConfigManagerErrorCode":0,"Service":"usbccgp","PNPDeviceID":"USB\\VID_1A2C&PID_2124\\6&103A2AC2&0&1"},
+    {"Name":"USB Input Device","Manufacturer":"(Standard system devices)","Status":"OK","ConfigManagerErrorCode":0,"Service":"HidUsb","PNPDeviceID":"USB\\VID_0483&PID_0011\\6&2BA4AEC4&0&9"},
+    {"Name":"USB Input Device","Manufacturer":"(Standard system devices)","Status":"OK","ConfigManagerErrorCode":0,"Service":"HidUsb","PNPDeviceID":"USB\\VID_1A2C&PID_2124&MI_00\\7&32F5606D&0&0000"},
+    {"Name":"USB Root Hub (USB 3.0)","Manufacturer":"(Standard USB HUBs)","Status":"OK","ConfigManagerErrorCode":0,"Service":"USBHUB3","PNPDeviceID":"USB\\ROOT_HUB30\\5&48D5B1C&0&0"},
+    {"Name":"USB Input Device","Manufacturer":"(Standard system devices)","Status":"OK","ConfigManagerErrorCode":0,"Service":"HidUsb","PNPDeviceID":"USB\\VID_1A2C&PID_2124&MI_01\\7&32F5606D&0&0001"}
+]
+
+=== [HID_CLASS] (abridged to observed instances) ===
+USB\VID_1A2C&PID_2124&MI_00\7&31AEB5B7&0&0000  USB Input Device      Unknown
+HID\VID_17EF&PID_60FF&COL05\7&3191EF3A&0&0004   HID-compliant device  Unknown
+HID\VID_413C&PID_2113&MI_01&COL01\8&245CF70E&0&0000 HID-compliant system controller Unknown
+USB\VID_413C&PID_2113&MI_00\7&384EE585&0&0000   USB Input Device      Unknown
+USB\VID_1A2C&PID_2124&MI_01\7&31AEB5B7&0&0001   USB Input Device      Unknown
+HID\VID_17EF&PID_60FF&COL06\7&3191EF3A&0&0005   HID vendor-defined     Unknown
+USB\VID_10C4&PID_0005\6&2BA4AEC4&0&9            USB Input Device      Unknown
+HID\VID_413C&PID_2113&MI_01&COL02\8&245CF70E&0&0001 HID consumer control Unknown
+USB\VID_413C&PID_2113&MI_01\7&384EE585&0&0001    USB Input Device      Unknown
+USB\VID_0000&PID_3825\6&2BA4AEC4&0&11            USB Input Device      Unknown
+HID\VID_1A2C&PID_2124&MI_01&COL01\8&2B6CFF2A&0&0000 HID consumer control Unknown
+HID\VID_17EF&PID_60FF&COL02\7&3191EF3A&0&0001   HID consumer control   Unknown
+USB\VID_10C4&PID_0005\6&103A2AC2&0&2            USB Input Device      OK
+HID\VID_1A2C&PID_2124&MI_01&COL02\8&2B6CFF2A&0&0001 HID system controller Unknown
+HID\VID_17EF&PID_60FF&COL03\7&3191EF3A&0&0002   HID system controller  Unknown
+HID\VID_1A2C&PID_2124&MI_01&COL02\8&FC2B650&0&0001 HID system controller OK
+HID\VID_1A2C&PID_2124&MI_01&COL01\8&FC2B650&0&0000 HID consumer control OK
+USB\VID_17EF&PID_60FF\6&2BA4AEC4&0&5            USB Input Device      Unknown
+USB\VID_0483&PID_0011\6&2BA4AEC4&0&9            USB Input Device      OK
+USB\VID_1A2C&PID_2124&MI_00\7&32F5606D&0&0000   USB Input Device      OK
+USB\VID_10C4&PID_0005\6&74DC41B&0&1             USB Input Device      Unknown
+USB\VID_10C4&PID_0005\6&74DC41B&0&2             USB Input Device      Unknown
+HID\VID_17EF&PID_60FF&COL04\7&3191EF3A&0&0003   HID vendor-defined     Unknown
+USB\VID_10C4&PID_0005\6&2BA4AEC4&0&11           USB Input Device      Unknown
+USB\VID_1A2C&PID_2124&MI_01\7&32F5606D&0&0001   USB Input Device      OK
+
+=== [KEYBOARD] ===
+HID\VID_413C&PID_2113&MI_00&COL00\8&85B94C&0&0000  HID Keyboard Device  Unknown
+HID\VID_0483&PID_0011\7&202CFFBB&0&0000           HID Keyboard Device  OK
+HID\VID_1A2C&PID_2124&MI_00&COL00\8&13A972E5&0&0000 HID Keyboard Device Unknown
+HID\VID_1A2C&PID_2124&MI_00&COL00\8&3399F412&0&0000 HID Keyboard Device OK
+
+=== [PORTS_CLASS] ===
+{"FriendlyName":"USB Serial Port (COM3)","Status":"Unknown","Problem":45,"Driver":"USB Serial Port","InstanceId":"FTDIBUS\\VID_0403+PID_6001+FTB6SPL3A\\0000"}
+{"FriendlyName":"Communications Port (COM1)","Status":"OK","Problem":0,"Driver":"Communications Port","InstanceId":"ACPI\\PNP0501\\0"}
+{"FriendlyName":"USB-SERIAL CH340 (COM4)","Status":"Unknown","Problem":45,"Driver":"USB-SERIAL CH340","InstanceId":"USB\\VID_1A86&PID_7523\\6&2BA4AEC4&0&9"}
+
+=== [SYSTEM_PORTS] ===
+COM1
+
+=== [SERIALCOMM_MAP] ===
+\Device\Serial0 = COM1
+
+=== [WIN32_SERIALPORT] ===
+{"DeviceID":"COM1","Description":"Communications Port","Name":"Communications Port (COM1)","Status":"OK","ConfigManagerErrorCode":0,"PNPDeviceID":"ACPI\\PNP0501\\0"}
+
+=== [FTDI_CH340_DEVICE_PARAMS] ===
+Path HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\FTDIBUS\VID_0403+PID_6001+FTB6SPL3A\0000\Device Parameters
+BaudRate=<empty> Parity=<empty> DataBits=<empty> StopBits=<empty> FlowControl=<empty>
+Path HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\VID_0403&PID_6001\FTB6SPL3\Device Parameters
+BaudRate=<empty> Parity=<empty> DataBits=<empty> StopBits=<empty> FlowControl=<empty>
+Path HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\VID_1A86&PID_7523\6&2ba4aec4&0&9\Device Parameters
+BaudRate=<empty> Parity=<empty> DataBits=<empty> StopBits=<empty> FlowControl=<empty>
+
+=== [SERIAL_CAPTURE_PROBE — 6 s each, 9600,8,N,1] ===
+{"port":"COM3","probe":"9600,8,N,1","opened":false,"error":"System.Management.Automation.MethodInvocationException: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM3' does not exist.\"","bytes":[],"byte_count":0}
+{"port":"COM4","probe":"9600,8,N,1","opened":false,"error":"System.Management.Automation.MethodInvocationException: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM4' does not exist.\"","bytes":[],"byte_count":0}
+
+=== [ADC] ===
+python -c "import google.auth; print(google.auth.default())"
+(<google.oauth2.credentials.Credentials object at 0x...>, 'gen-lang-client-0132243782')

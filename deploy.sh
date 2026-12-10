@@ -110,6 +110,24 @@ else
 fi
 
 echo ""
+echo "=== 4d/6  Google SSO configuration (optional) ==="
+SSO_ENABLED="${SSO_ENABLED:-False}"
+GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
+GOOGLE_REDIRECT_URI="${GOOGLE_REDIRECT_URI:-}"
+GOOGLE_OIDC_ISSUER="${GOOGLE_OIDC_ISSUER:-https://accounts.google.com}"
+SSO_SECRET_NAME="${SSO_SECRET_NAME:-kalika-google-client-secret}"
+SSO_SECRET_ARG=""
+if [[ "$SSO_ENABLED" == "True" ]]; then
+  if [[ -z "$GOOGLE_CLIENT_ID" || -z "$GOOGLE_REDIRECT_URI" ]]; then
+    echo "✗ SSO_ENABLED=True requires GOOGLE_CLIENT_ID and GOOGLE_REDIRECT_URI"; exit 1
+  fi
+  if ! gcloud secrets describe "$SSO_SECRET_NAME" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "✗ Secret '${SSO_SECRET_NAME}' not found. Store the Google client secret first:"; exit 1
+  fi
+  SSO_SECRET_ARG=",GOOGLE_CLIENT_SECRET=$SSO_SECRET_NAME:latest"
+fi
+
+echo ""
 echo "=== 5/6  Deploying Cloud Run service + connecting to Cloud SQL ==="
 gcloud run deploy "$SERVICE" \
   --image="${IMAGE}" \
@@ -139,10 +157,14 @@ LOG_LEVEL=INFO,\
 GCS_LOG_UPLOAD_ENABLED=True,\
 GCS_LOG_PREFIX=Kalika_inventory/Logs,\
 GCS_LOG_UPLOAD_INTERVAL_SECONDS=60,\
+SSO_ENABLED=${SSO_ENABLED},\
+GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID},\
+GOOGLE_OIDC_ISSUER=${GOOGLE_OIDC_ISSUER},\
+GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI},\
 MAIL_ENABLED=${MAIL_ENABLED},\
 MAIL_USERNAME=${MAIL_USERNAME:-kalikaenterprises@gmail.com},\
 MAIL_FROM=${MAIL_FROM:-kalikaenterprises@gmail.com}" \
-  --set-secrets="CLOUD_SQL_DB_PASS=$DB_SECRET:latest,JWT_SECRET=$JWT_SECRET_NAME:latest${MAIL_SECRET_ARG}"
+  --set-secrets="CLOUD_SQL_DB_PASS=$DB_SECRET:latest,JWT_SECRET=$JWT_SECRET_NAME:latest${MAIL_SECRET_ARG}${SSO_SECRET_ARG}"
 
 # Give Cloud Run's default compute service account SQL Client + storage read roles
 RUNNER_SA="$(gcloud run services describe "$SERVICE" --region="${REGION}" --project="${PROJECT_ID}" --format='value(spec.template.spec.serviceAccountName)')"

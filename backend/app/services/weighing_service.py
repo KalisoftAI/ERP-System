@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -105,15 +105,28 @@ def tare_setting_exists(db: Session, size: str, exclude_id: int | None = None) -
 # Product resolution (weighing context — finished goods, stock kept in KG)
 # ---------------------------------------------------------------------------
 def resolve_weighing_product(
-    db: Session, product_id: int | None, product_name: str, item_code: str = ""
+    db: Session, product_id: int | None, product_name: str, item_code: str = "",
+    barcode: str = "",
 ) -> Product | None:
     """Match the machine-entered product to the master, creating it lazily.
 
-    Existing products are always reused unchanged. New products created here
-    are finished goods whose stock is tracked by weight (uom KG).
+    Existing products are always reused unchanged. A barcode already mapped on
+    the product master wins over typed names. New products created here are
+    finished goods whose stock is tracked by weight (uom KG).
     """
     if product_id:
         return db.get(Product, product_id)
+    bc = (barcode or "").strip()
+    if bc:
+        try:
+            product_id_by_barcode = db.execute(
+                text("SELECT id FROM products WHERE barcode = :barcode LIMIT 1"),
+                {"barcode": bc},
+            ).scalar()
+        except Exception:
+            product_id_by_barcode = None
+        if product_id_by_barcode:
+            return db.get(Product, product_id_by_barcode)
     ic = (item_code or "").strip()
     name = " ".join((product_name or "").split()).strip()
     if ic:
@@ -195,7 +208,9 @@ def _process_transaction(db: Session, txn: WeighingTransaction, payload, user_na
     Runs inside a savepoint (caller wraps with db.begin_nested) so a failure
     never loses the inbox transaction row.
     """
-    product = resolve_weighing_product(db, payload.product_id, payload.product, payload.item_code)
+    product = resolve_weighing_product(
+        db, payload.product_id, payload.product, payload.item_code, payload.barcode or ""
+    )
     if product is None:
         raise ValueError("Product is required — provide product_id or a product/model name")
 
