@@ -488,6 +488,8 @@ async def durable_request_logging(request: Request, call_next):
 
 @app.on_event("startup")
 def on_startup():
+    if not settings.DEBUG and settings.JWT_SECRET == "change-me-in-production":
+        raise RuntimeError("JWT_SECRET must be set to a strong value outside DEBUG mode")
     _log_uploader.start()
     log.info("Kalika ERP v%s starting …", settings.APP_VERSION)
     if _FRONTEND_DIST is not None:
@@ -667,7 +669,9 @@ def _serve_frontend(path: str):
     index = _FRONTEND_DIST / "index.html"
     if not index.exists():
         return RedirectResponse(url="/docs")
-    target = _FRONTEND_DIST / path
+    target = (_FRONTEND_DIST / path).resolve()
+    if not target.is_relative_to(_FRONTEND_DIST.resolve()):
+        return FileResponse(index)
     if target.is_file():
         return FileResponse(target)
     return FileResponse(index)
