@@ -272,13 +272,19 @@ export default function Layout() {
                   ))}
                 </div>
               ))}
-              {user?.role === 'admin' && (
+              {(user?.role === 'admin' || user?.role === 'manager') && (
                 <div className="mt-1">
                   <div className="sidebar-group-label">Administration</div>
-                  <NavLink to="/users" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
-                    <span className="icon-holder"><ShieldCheck size={17} /></span>
-                    <span className="flex-1 text-left truncate">Users</span>
+                  <NavLink to="/activity-log" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
+                    <span className="icon-holder"><History size={17} /></span>
+                    <span className="flex-1 text-left truncate">Activity Log</span>
                   </NavLink>
+                  {user?.role === 'admin' && (
+                    <NavLink to="/users" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
+                      <span className="icon-holder"><ShieldCheck size={17} /></span>
+                      <span className="flex-1 text-left truncate">Users</span>
+                    </NavLink>
+                  )}
                 </div>
               )}
             </nav>

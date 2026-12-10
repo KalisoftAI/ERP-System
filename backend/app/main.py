@@ -688,7 +688,7 @@ def on_startup():
 
 
 @app.on_event("shutdown")
-def on_shutdown():
+def on_shutdown_tcp():
     try:
         from .services import weighing_tcp
         weighing_tcp.weighing_tcp_receiver.stop()
@@ -697,7 +697,7 @@ def on_shutdown():
 
 
 @app.on_event("shutdown")
-def on_shutdown():
+def on_shutdown_logging():
     _log_uploader.stop()
     log.info("Kalika ERP logging stopped.")
 
