@@ -208,7 +208,9 @@ def build_simulation_payload(overrides: dict[str, Any] | None = None) -> dict[st
     payload: dict[str, Any] = {
         "product": "TEST",
         "size": "400mm",
-        "grade": "Higher",
+        # Listed alias only (HG/h/Hand). Legacy "Higher" is no longer an alias:
+        # unknown grades must stay PENDING for manual review.
+        "grade": "hg",
         "micron": "4500",
         "production_date": date.today().isoformat(),
         "box_number": "1",

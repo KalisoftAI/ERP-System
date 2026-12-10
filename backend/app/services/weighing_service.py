@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -42,6 +42,9 @@ from ..models import (
     ProductionRecord, StockMovement, TareWeightSetting, WeighingTransaction,
 )
 from ..schemas import WeighingTransactionIn
+from .grade_normalization import (
+    GRADE_HAND, GRADE_MACHINE, GRADE_UNKNOWN, grade_label, normalize_grade,
+)
 from .product_core_mapping import (
     derive_core_size_mm, find_existing_product, is_stretch_film,
 )
@@ -92,9 +95,9 @@ def normalize_size(size: str | None) -> str:
     return "".join((size or "").split()).lower()
 
 
-GRADE_HAND = "HAND"
-GRADE_MACHINE = "MACHINE"
-GRADE_UNKNOWN = "UNKNOWN"
+# GRADE_HAND / GRADE_MACHINE / GRADE_UNKNOWN are re-exported from the single
+# centralized normalizer (services/grade_normalization.py). No other module may
+# define its own machine-grade alias table.
 
 CATEGORY_REGULAR = "REGULAR"
 CATEGORY_PRINTING = "PRINTING"
@@ -140,9 +143,13 @@ def effective_tare_category(category: str | None) -> str:
 
 
 def derive_grade_type(raw: dict[str, Any] | Any) -> str:
-    """Derive HAND/MACHINE/UNKNOWN from a payload or raw payload dict.
-    Numeric/ambiguous grade values return UNKNOWN so no Hand Grade tare is used
-    silently. Callers may override with an explicit ``grade_type`` field.
+    """Resolve HAND/MACHINE/UNKNOWN using the centralized normalizer.
+
+    The machine-provided ``grade`` value is the ONLY alias source; no product
+    text heuristics and no assumed Hand Grade for a missing/unknown grade.
+    An explicit ERP-side ``grade_type`` (HAND/MACHINE/UNKNOWN) still wins for
+    callers that already classified the row - it is an ERP field, not a machine
+    alias.
     """
     if not isinstance(raw, dict):
         raw = getattr(raw, "model_dump", lambda: {})()
@@ -150,21 +157,7 @@ def derive_grade_type(raw: dict[str, Any] | Any) -> str:
     explicit = str(raw.get("grade_type") or "").strip().upper()
     if explicit in {GRADE_HAND, GRADE_MACHINE, GRADE_UNKNOWN}:
         return explicit
-    grade = str(raw.get("grade") or "").strip().lower()
-    product = str(raw.get("product") or "").lower()
-    if grade in {"mg", "m/g", "machine", "machine grade"} or "machine grade" in product:
-        return GRADE_MACHINE
-    if grade in {"hg", "h/g", "hand", "hand grade", "higher"} or "hand grade" in product:
-        return GRADE_HAND
-    if not grade:
-        # No grade was supplied. All pre-Phase-2 tare settings are HAND/REGULAR,
-        # so an absent grade must keep the legacy behaviour for existing (also
-        # non-Stretch-Film) products instead of silently disabling tare lookup.
-        return GRADE_HAND
-    # A non-empty but unrecognized grade (e.g. a micron value such as "23" put
-    # in the grade field) is genuinely ambiguous: hold it for manual review
-    # rather than guessing a Hand Grade tare.
-    return GRADE_UNKNOWN
+    return normalize_grade(raw.get("grade"))
 
 
 def load_verified_historical_scope() -> dict[str, Any]:
@@ -709,7 +702,11 @@ def _record_context(db: Session, record: ProductionRecord) -> dict[str, Any]:
     size = str(raw.get("size") or record.size or "").strip()
     width, detected_category, display_size = parse_sticker_size(size)
     category = (record.category or detected_category or CATEGORY_REGULAR).upper()
-    grade_type = (record.grade_type or derive_grade_type(raw)).upper()
+    # Original machine value is preserved verbatim (raw_payload + record.grade);
+    # the ERP grade is ALWAYS derived through the centralized normalizer so
+    # ingestion, Retry Sync, reprocessing and recalc detection agree.
+    original_grade = str(raw.get("grade") or record.grade or "")
+    grade_type = normalize_grade(original_grade)
     film_width_mm = record.film_width_mm or width
     core_size_mm = normalize_core_size(record.core_size_mm)
     if core_size_mm is None:
@@ -725,6 +722,7 @@ def _record_context(db: Session, record: ProductionRecord) -> dict[str, Any]:
         "film_width_mm": film_width_mm,
         "category": category,
         "grade_type": grade_type,
+        "original_grade": original_grade,
         "core_size_mm": core_size_mm,
     }
 
@@ -929,6 +927,408 @@ def recalculate_tare_missing(
     result["updated"] = updated
     result["updated_count"] = len(updated)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Automatic Tare Missing detection -> READ-ONLY preview -> approved recalc
+# ---------------------------------------------------------------------------
+# The existing ``recalculate_tare_missing`` keeps its reviewed 107-ID scope and
+# its safeguards UNCHANGED. Everything below is a separate, bounded candidate
+# selection for records outside that scope, plus the explicit approval path.
+# Both paths reuse ``find_tare_setting`` / ``reprocess_record`` /
+# ``post_record_to_inventory`` - there is no second tare or inventory engine.
+
+RECALC_LOOKBACK_DAYS = 30
+RECALC_STATUS_ELIGIBLE = "ELIGIBLE"
+RECALC_STATUS_REVIEW = "MANUAL_REVIEW"
+RECALC_STATUS_EXCLUDED = "EXCLUDED"
+RECALC_STATUS_LABELS = {
+    RECALC_STATUS_ELIGIBLE: "Eligible",
+    RECALC_STATUS_REVIEW: "Manual Review",
+    RECALC_STATUS_EXCLUDED: "Excluded",
+}
+
+
+def _recalc_inputs(db: Session, *, trigger_settings: list[TareWeightSetting],
+                   anchor: datetime, lookback_days: int) -> dict[str, Any]:
+    """Snapshot the read-only facts needed to revalidate every candidate."""
+    scope = load_verified_historical_scope()
+    uid_counts = dict(db.execute(
+        select(WeighingTransaction.transaction_uid, func.count())
+        .group_by(WeighingTransaction.transaction_uid)
+    ).all())
+    movement_counts = dict(db.execute(
+        select(StockMovement.ref_id, func.count())
+        .where(StockMovement.ref_type == REF_TYPE)
+        .group_by(StockMovement.ref_id)
+    ).all())
+    return {
+        "db": db,
+        "trigger_ids": {s.id for s in trigger_settings},
+        "anchor": anchor,
+        "lookback_days": lookback_days,
+        "scope_ids": {int(x) for x in scope.get("eligible_ids", [])},
+        "manual_ids": {int(x) for x in scope.get("manual_review_ids", [])},
+        "uid_counts": uid_counts,
+        "movement_counts": movement_counts,
+    }
+
+
+def _evaluate_recalc_candidate(record: ProductionRecord,
+                               inputs: dict[str, Any]) -> dict[str, Any]:
+    """Classify ONE record as Eligible / Manual Review / Excluded (read-only).
+
+    All matching goes through ``_record_context`` (original machine payload) and
+    ``find_tare_setting`` (the existing effective grade/category/width/core
+    rules). No weight, status or inventory row is touched here.
+    """
+    db = inputs["db"]
+    ctx = _record_context(db, record)
+    original_grade = ctx["original_grade"]
+    # Centralized normalizer - identical for ingestion, Retry Sync, reprocessing
+    # and this detection path.
+    grade_type = normalize_grade(original_grade)
+    gross = float(record.gross_weight or 0)
+    size, category = ctx["size"], ctx["category"]
+    core, width = ctx["core_size_mm"], ctx["film_width_mm"]
+    txn, uid = ctx["transaction"], ctx["transaction_uid"]
+
+    setting = None
+    if grade_type != GRADE_UNKNOWN:
+        setting = find_tare_setting(
+            db, size, core, grade_type=grade_type, category=category
+        )
+    proposed_tare = float(setting.tare_weight) if setting else None
+    expected_net = round(gross - proposed_tare, 3) if proposed_tare is not None else None
+
+    reasons: list[str] = []
+    if record.inventory_sync_status == SYNC_SYNCED:
+        reasons.append("already_synced")
+    if record.tare_weight is not None or record.net_weight is not None:
+        reasons.append("tare_already_applied")
+    if (record.inventory_movement_id is not None
+            or inputs["movement_counts"].get(record.id, 0) > 0):
+        reasons.append("inventory_movement_exists")
+    if gross <= 0:
+        reasons.append("invalid_gross_weight")
+    if grade_type == GRADE_UNKNOWN:
+        reasons.append("ambiguous_grade_type")
+    if width is None or core is None:
+        reasons.append("missing_width_or_core")
+    if setting is None:
+        reasons.append("no_active_effective_tare")
+    elif setting.id not in inputs["trigger_ids"]:
+        reasons.append("not_matching_trigger_setting")
+    if expected_net is None:
+        reasons.append("no_expected_net")
+    elif expected_net <= 0:
+        reasons.append("zero_or_negative_net")
+    if inputs["uid_counts"].get(uid, 0) != 1:
+        reasons.append("duplicate_transaction_uid")
+    if txn is not None and txn.production_record_id not in (None, record.id):
+        reasons.append("transaction_links_another_record")
+    if record.id in inputs["manual_ids"]:
+        reasons.append("manual_review_scope")
+
+    in_verified_scope = record.id in inputs["scope_ids"]
+    if in_verified_scope:
+        # Existing historical safeguards, unchanged.
+        if record.inventory_sync_status not in (SYNC_PENDING, SYNC_FAILED):
+            reasons.append(f"sync_status={record.inventory_sync_status}")
+    else:
+        # Separate safe candidate-selection process for records OUTSIDE the
+        # reviewed historical scope: never "every historical record".
+        # Only recent, machine-originated, auditable Tare Missing rows that
+        # resolve to the newly active setting are considered.
+        if txn is None or not ctx["raw"]:
+            reasons.append("no_original_machine_payload")
+        if record.inventory_sync_status != SYNC_PENDING:
+            reasons.append("not_tare_missing_pending")
+        err = (record.inventory_sync_error or "").lower()
+        if err and ("no tare weight configured" not in err
+                    and "grade type is ambiguous" not in err):
+            reasons.append("pending_for_other_reason")
+        created = record.created_at
+        lower = inputs["anchor"] - timedelta(days=inputs["lookback_days"])
+        if created is None or created > inputs["anchor"] or created < lower:
+            reasons.append("outside_effective_window")
+
+    if not reasons:
+        status = RECALC_STATUS_ELIGIBLE
+    elif "ambiguous_grade_type" in reasons and set(reasons) <= {
+        "ambiguous_grade_type", "no_active_effective_tare", "no_expected_net",
+        "pending_for_other_reason",
+    }:
+        status = RECALC_STATUS_REVIEW
+    else:
+        status = RECALC_STATUS_EXCLUDED
+
+    product_name = (record.machine_plu_name or record.product_name
+                    or (record.product.model if record.product else "") or "")
+    return {
+        "record_id": record.id,
+        "batch_number": record.remark or "",
+        "box_number": record.box_number,
+        "production_date": (record.production_date.isoformat()
+                            if record.production_date else None),
+        "product": product_name,
+        "size": size,
+        "core": core,
+        "original_grade": original_grade,
+        "normalized_grade": grade_label(grade_type),
+        "category": category,
+        "gross_weight": gross,
+        "proposed_tare": proposed_tare,
+        "expected_net_weight": expected_net,
+        "tare_setting_id": setting.id if setting else None,
+        "status": status,
+        "status_label": RECALC_STATUS_LABELS[status],
+        "reason": "; ".join(reasons) if reasons else "eligible",
+        "inventory_sync_status": record.inventory_sync_status,
+        "transaction_uid": uid,
+        "raw_payload": txn.raw_payload if txn else "",
+        # Internal fields for approval-time revalidation / audit fingerprint.
+        "_grade_type": grade_type,
+        "_previous_status": record.inventory_sync_status,
+        "_previous_tare": record.tare_weight,
+        "_scope": "verified" if in_verified_scope else "recent",
+    }
+
+
+def _empty_recalc_preview(setting_id: int | None, note: str = "") -> dict[str, Any]:
+    return {
+        "setting_id": setting_id, "read_only": True, "note": note,
+        "setting_revision": None,
+        "scope_count": 0, "manual_review_ids": [],
+        "total_checked": 0, "eligible_count": 0,
+        "manual_review_count": 0, "excluded_count": 0,
+        "total_expected_net": 0.0, "eligible_ids": [], "rows": [],
+        "effective_from": None, "effective_to": None,
+        "out_of_scope_policy": {
+            "lookback_days": RECALC_LOOKBACK_DAYS,
+            "requires_original_transaction": True,
+            "requires_active_matching_setting": True,
+            "requires_unique_uid_and_no_movement": True,
+        },
+    }
+
+
+def _recalc_trigger(db: Session, setting_id: int | None,
+                    lookback_days: int) -> tuple[list[TareWeightSetting], datetime, str]:
+    """Resolve the active setting(s) that triggered detection and the anchor."""
+    if setting_id is not None:
+        setting = db.get(TareWeightSetting, setting_id)
+        if setting is None:
+            raise ValueError(f"Tare setting {setting_id} not found.")
+        if not setting.is_active:
+            return [], datetime.utcnow(), "inactive_setting"
+        anchor = max(setting.created_at or datetime.utcnow(),
+                     setting.updated_at or datetime.utcnow())
+        return [setting], anchor, ""
+    trigger = db.scalars(
+        select(TareWeightSetting).where(TareWeightSetting.is_active == True)  # noqa: E712
+    ).all()
+    return trigger, datetime.utcnow(), ""
+
+
+def find_recalc_candidates(
+    db: Session, *, setting_id: int | None = None,
+    lookback_days: int = RECALC_LOOKBACK_DAYS,
+) -> dict[str, Any]:
+    """READ-ONLY preview of PENDING Tare Missing records for a setting.
+
+    ``setting_id`` scopes detection to the setting that was just created,
+    updated or activated (the notification flow). Without it, all currently
+    active settings are considered. Verified historical scope records keep the
+    existing safeguards; other records use the separate bounded policy above.
+    """
+    trigger_settings, anchor, note = _recalc_trigger(db, setting_id, lookback_days)
+    if note:
+        return _empty_recalc_preview(setting_id, note)
+
+    inputs = _recalc_inputs(db, trigger_settings=trigger_settings,
+                            anchor=anchor, lookback_days=lookback_days)
+    candidates = db.scalars(
+        select(ProductionRecord).where(
+            ProductionRecord.tare_weight.is_(None),
+            ProductionRecord.net_weight.is_(None),
+            ProductionRecord.inventory_sync_status.in_((SYNC_PENDING, SYNC_FAILED)),
+        ).order_by(ProductionRecord.id)
+    ).all()
+    rows = [_evaluate_recalc_candidate(r, inputs) for r in candidates]
+    eligible = [r for r in rows if r["status"] == RECALC_STATUS_ELIGIBLE]
+    result = _empty_recalc_preview(setting_id)
+    result.update({
+        "scope_count": len(inputs["scope_ids"]),
+        "manual_review_ids": sorted(inputs["manual_ids"]),
+        "total_checked": len(rows),
+        "eligible_count": len(eligible),
+        "manual_review_count": sum(
+            1 for r in rows if r["status"] == RECALC_STATUS_REVIEW),
+        "excluded_count": sum(
+            1 for r in rows if r["status"] == RECALC_STATUS_EXCLUDED),
+        "total_expected_net": round(
+            sum(float(r["expected_net_weight"] or 0) for r in eligible), 3),
+        "eligible_ids": [r["record_id"] for r in eligible],
+        "rows": rows,
+        "effective_from": (anchor - timedelta(days=lookback_days)).isoformat(),
+        "effective_to": anchor.isoformat(),
+        # Stateless preview fingerprint: approval must belong to THIS revision
+        # of the setting (an edit/activation/deactivation changes updated_at).
+        "setting_revision": anchor.isoformat() if setting_id is not None else None,
+    })
+    return result
+
+
+def count_recalc_candidates(db: Session, *, setting_id: int) -> int:
+    """Lightweight notification count (same read-only selection, no writes)."""
+    return find_recalc_candidates(db, setting_id=setting_id)["eligible_count"]
+
+
+def _lock_record_for_update(db: Session, record: ProductionRecord) -> None:
+    """Row-level lock on PostgreSQL so two approvals cannot process one record."""
+    if db.get_bind().dialect.name != "postgresql":
+        return  # SQLite (tests) has no row locks; revalidation still applies.
+    db.refresh(record, with_for_update=True)
+
+
+def approve_recalculation(
+    db: Session, *, record_ids: list[int], setting_id: int | None = None,
+    user_name: str = "", preview_revision: str | None = None,
+) -> dict[str, Any]:
+    """Explicit admin approval: revalidate, then use ``reprocess_record``.
+
+    Exactly-once inventory is guaranteed by the existing workflow:
+    ``reprocess_record`` -> ``post_record_to_inventory`` adopts an existing
+    (ref_type, ref_id) movement and the PostgreSQL partial unique index
+    ``uq_stock_movements_production_record`` is the final guard. A preview is
+    recomputed here, so no client-supplied state is trusted.
+    """
+    requested: list[int] = []
+    for rid in record_ids or []:
+        rid = int(rid)
+        if rid not in requested:
+            requested.append(rid)
+
+    preview = find_recalc_candidates(db, setting_id=setting_id)
+    revision_mismatch = (
+        preview_revision is not None
+        and preview["setting_revision"] != preview_revision
+    )
+    eligible_by_id = {
+        r["record_id"]: r for r in preview["rows"]
+        if r["status"] == RECALC_STATUS_ELIGIBLE
+    }
+    if revision_mismatch:
+        eligible_by_id = {}   # setting changed after the reviewed preview
+    # Fresh read at approval time; never reuse a stale identity-map object.
+    db.expire_all()
+    inputs = None  # computed lazily below for per-record revalidation
+    rows: list[dict[str, Any]] = []
+    audit_entries: list[dict[str, Any]] = []
+
+    def _audit(record_id: int, row: dict[str, Any], result: str,
+               reason: str = "") -> dict[str, Any]:
+        entry = {
+            "original_machine_grade": row.get("original_grade", ""),
+            "normalized_grade": row.get("normalized_grade", ""),
+            "previous_record_status": row.get("_previous_status", ""),
+            "applied_tare_weight": row.get("proposed_tare"),
+            "tare_setting_id": row.get("tare_setting_id"),
+            "previous_tare_value": row.get("_previous_tare"),
+            "new_net_weight": row.get("expected_net_weight"),
+            "recalculation_timestamp": datetime.utcnow().isoformat() + "Z",
+            "approved_by": user_name,
+            "processing_result": result,
+            "failure_reason": reason,
+        }
+        audit_entries.append({"record_id": record_id, "audit": entry})
+        return entry
+
+    for rid in requested:
+        preview_row = eligible_by_id.get(rid)
+        if preview_row is None:
+            reason = ("setting_changed_after_preview" if revision_mismatch
+                      else "not_eligible_in_current_preview")
+            rows.append({"record_id": rid, "result": "SKIPPED",
+                         "reason": reason, "status_label": "Skipped"})
+            _audit(rid, {}, "SKIPPED", reason)
+            continue
+        record = db.get(ProductionRecord, rid)
+        if record is None:
+            rows.append({"record_id": rid, "result": "SKIPPED",
+                         "reason": "record_not_found", "status_label": "Skipped"})
+            _audit(rid, preview_row, "SKIPPED", "record_not_found")
+            continue
+        try:
+            _lock_record_for_update(db, record)
+        except Exception:
+            db.rollback()
+        # Revalidate every condition against the latest DB state, using the
+        # SAME trigger/anchor policy as the approved preview.
+        if inputs is None:
+            trigger, anchor, _ = _recalc_trigger(db, setting_id, RECALC_LOOKBACK_DAYS)
+            inputs = _recalc_inputs(db, trigger_settings=trigger,
+                                    anchor=anchor,
+                                    lookback_days=RECALC_LOOKBACK_DAYS)
+        fresh = _evaluate_recalc_candidate(record, inputs)
+        if fresh["status"] != RECALC_STATUS_ELIGIBLE:
+            rows.append({"record_id": rid, "result": "SKIPPED",
+                         "reason": fresh["reason"], "status_label": "Skipped"})
+            _audit(rid, preview_row, "SKIPPED", fresh["reason"])
+            continue
+        # Preview fingerprint: setting/tare/gross/status must not have changed.
+        if (fresh["tare_setting_id"] != preview_row["tare_setting_id"]
+                or fresh["proposed_tare"] != preview_row["proposed_tare"]
+                or fresh["gross_weight"] != preview_row["gross_weight"]
+                or fresh["_previous_status"] != preview_row["_previous_status"]):
+            rows.append({"record_id": rid, "result": "SKIPPED",
+                         "reason": "changed_after_preview",
+                         "status_label": "Skipped"})
+            _audit(rid, preview_row, "SKIPPED", "changed_after_preview")
+            continue
+        try:
+            updated = reprocess_record(db, record)
+        except Exception as exc:
+            db.rollback()
+            reason = str(exc)[:2000]
+            rows.append({"record_id": rid, "result": "FAILED",
+                         "reason": reason, "status_label": "Failed"})
+            _audit(rid, preview_row, "FAILED", reason)
+            continue
+        if updated.inventory_sync_status != SYNC_SYNCED:
+            reason = updated.inventory_sync_error or "inventory posting did not succeed"
+            rows.append({"record_id": rid, "result": "FAILED",
+                         "reason": reason, "status_label": "Failed"})
+            _audit(rid, preview_row, "FAILED", reason)
+            continue
+        rows.append({
+            "record_id": rid, "result": "SUCCESS", "reason": "",
+            "status_label": "Recalculated",
+            "tare_weight": updated.tare_weight,
+            "tare_setting_id": updated.tare_weight_setting_id,
+            "net_weight": updated.net_weight,
+            "gross_weight": updated.gross_weight,
+            "inventory_sync_status": updated.inventory_sync_status,
+            "inventory_movement_id": updated.inventory_movement_id,
+        })
+        _audit(rid, preview_row, "SUCCESS")
+
+    success = sum(1 for r in rows if r["result"] == "SUCCESS")
+    failed = sum(1 for r in rows if r["result"] == "FAILED")
+    skipped = sum(1 for r in rows if r["result"] == "SKIPPED")
+    return {
+        "setting_id": setting_id,
+        "total_processed": len(rows),
+        "success_count": success,
+        "failed_count": failed,
+        "skipped_count": skipped,
+        "manual_review_required": preview["manual_review_count"],
+        "setting_revision": preview["setting_revision"],
+        "rows": rows,
+        "audit_entries": audit_entries,
+        "approved_by": user_name,
+    }
 
 
 def apply_manual_tare(

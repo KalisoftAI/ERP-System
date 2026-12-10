@@ -39,7 +39,7 @@ from ..models import (
 )
 from ..schemas import (
     BridgeHeartbeatIn, MachineConfigIn, ManualTareIn,
-    ProductionRecordUpdate, TareWeightSettingIn,
+    ProductionRecordUpdate, RecalculationApprovalIn, TareWeightSettingIn,
     TareWeightSettingUpdate, WeighingTransactionIn,
 )
 from ..services import machine_integration as mi
@@ -284,6 +284,17 @@ def list_tare_settings(db: Annotated[Session, Depends(get_db)], _: CurrentUser):
     return {"items": [_serialize_setting(s) for s in rows], "total": len(rows)}
 
 
+@router.get("/settings/tare-weights/{setting_id}/pending-preview", response_model=dict)
+def tare_setting_pending_preview(setting_id: int,
+                                 db: Annotated[Session, Depends(get_db)],
+                                 _: CurrentUser):
+    """READ-ONLY preview of PENDING Tare Missing records for one setting."""
+    try:
+        return ws.find_recalc_candidates(db, setting_id=setting_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
 @router.post("/settings/tare-weights", response_model=dict, status_code=status.HTTP_201_CREATED)
 def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depends(get_db)],
                         user: ManagerOrAdmin):
@@ -345,7 +356,10 @@ def create_tare_setting(body: TareWeightSettingIn, db: Annotated[Session, Depend
     write_audit(db, user, "CREATE", "tare_weight_settings", s.id,
                 f"Tare weight {s.tare_weight:g} {s.uom} for {s.grade_type}/"
                 f"{s.category}/{s.film_width_mm}mm/core {s.core_size_mm}")
-    return _serialize_setting(s)
+    out = _serialize_setting(s)
+    # Read-only detection only: never recalculate on save.
+    out["pending_recalc_count"] = ws.count_recalc_candidates(db, setting_id=s.id)
+    return out
 
 
 @router.patch("/settings/tare-weights/{setting_id}", response_model=dict)
@@ -411,7 +425,10 @@ def update_tare_setting(setting_id: int, body: TareWeightSettingUpdate,
                 f"Updated tare weight for {s.grade_type}/{s.category}/"
                 f"{s.film_width_mm}mm/core {s.core_size_mm}",
                 changes=data)
-    return _serialize_setting(s)
+    out = _serialize_setting(s)
+    # Covers activation as well as edits: read-only detection only.
+    out["pending_recalc_count"] = ws.count_recalc_candidates(db, setting_id=s.id)
+    return out
 
 
 @router.delete("/settings/tare-weights/{setting_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1242,6 +1259,69 @@ def recalculate_tare_missing_records(
         f"Recalculate tare missing (dry_run={dry_run}, "
         f"scope={result['scope_count']}, eligible={result['eligible_count']})",
     )
+    return result
+
+
+@router.get("/records/recalculation-preview", response_model=dict)
+def recalculation_preview(
+    db: Annotated[Session, Depends(get_db)], _: CurrentUser,
+    setting_id: int | None = Query(None, description="Scope detection to one active setting"),
+):
+    """READ-ONLY preview for the Approve & Recalculate workflow.
+
+    No audit row, no record update, no inventory posting - the candidate
+    selector only reads. Approval is a separate explicit admin action.
+    """
+    try:
+        return ws.find_recalc_candidates(db, setting_id=setting_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post("/records/approve-recalculation", response_model=dict)
+def approve_recalculation_endpoint(
+    body: RecalculationApprovalIn,
+    db: Annotated[Session, Depends(get_db)], user: ManagerOrAdmin,
+):
+    """Explicit admin approval of the reviewed preview (manager/admin only)."""
+    user_name = user.full_name or user.username
+    try:
+        result = ws.approve_recalculation(
+            db, record_ids=body.record_ids, setting_id=body.setting_id,
+            user_name=user_name, preview_revision=body.preview_revision,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    write_audit(
+        db, user, "UPDATE", "production_records", None,
+        f"Approve & Recalculate (setting={body.setting_id}, "
+        f"processed={result['total_processed']}, "
+        f"success={result['success_count']}, failed={result['failed_count']}, "
+        f"skipped={result['skipped_count']})",
+        changes={
+            "setting_id": body.setting_id,
+            "approved_by": user_name,
+            "total_processed": result["total_processed"],
+            "success_count": result["success_count"],
+            "failed_count": result["failed_count"],
+            "skipped_count": result["skipped_count"],
+            "manual_review_required": result["manual_review_required"],
+        },
+        updated=result["success_count"], failed=result["failed_count"],
+    )
+    # Per-record traceability through the existing immutable audit trail.
+    for entry in result.pop("audit_entries", []):
+        audit = entry["audit"]
+        result_text = audit["processing_result"]
+        write_audit(
+            db, user, "UPDATE", "production_records", entry["record_id"],
+            f"Tare recalculation {result_text.lower()} for record "
+            f"#{entry['record_id']} (setting {audit['tare_setting_id']})",
+            changes=audit,
+            updated=1 if result_text == "SUCCESS" else 0,
+            failed=1 if result_text == "FAILED" else 0,
+        )
     return result
 
 

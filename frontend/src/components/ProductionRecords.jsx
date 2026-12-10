@@ -10,6 +10,10 @@ import {
 } from 'lucide-react'
 import api, { downloadFile } from '../lib/api'
 import { friendlyFailure } from '../lib/weighingFailure'
+import {
+  approvalBody, approvableIds, failureRows, isApprovable,
+  previewSummary, resultSummary,
+} from '../lib/recalculationPreview'
 import { Card, Modal, Loading, Empty, Badge, StatCard, SearchSelect } from './ui'
 import Table from './Table'
 import { fmtNum, fmtWeighDate, fmtWeighTime } from '../lib/format'
@@ -220,6 +224,13 @@ export function ProductionRecordsTab({ products }) {
 
   useEffect(() => { loadSizes() }, [])
   useEffect(() => { load() }, [filters, page, pageSize])
+  // An approved Tare Missing recalculation (Tare Settings tab) refreshes the
+  // records list without a full page reload, using the existing event pattern.
+  useEffect(() => {
+    const refresh = () => load()
+    window.addEventListener('kalika:production-records-refresh', refresh)
+    return () => window.removeEventListener('kalika:production-records-refresh', refresh)
+  }, [filters, page, pageSize])
 
   const openNew = () => {
     setForm({ production_date: today(), gross_weight: '', box_number: '', barcode: '', size: '', core_size_mm: '', grade: '', micron: '', remark: '', product_id: null, product: '' })
@@ -1018,6 +1029,16 @@ export function TareWeightSettingsTab() {
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({})
   const [formError, setFormError] = useState('')
+  // Automatic Tare Missing detection -> read-only preview -> explicit approval.
+  const [notice, setNotice] = useState(null)
+  const [preview, setPreview] = useState(null)
+  const [showPreview, setShowPreview] = useState(false)
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+  const [selected, setSelected] = useState([])
+  const [detailRow, setDetailRow] = useState(null)
+  const [approveBusy, setApproveBusy] = useState(false)
+  const [recalcResult, setRecalcResult] = useState(null)
 
   const load = () => {
     setLoading(true)
@@ -1072,15 +1093,59 @@ export function TareWeightSettingsTab() {
         size: form.size.trim(), core_size_mm: core, tare_weight: tw,
         uom: form.uom || 'kg', notes: form.notes || '', is_active: isActive,
       }
-      if (form.id) {
-        await api.patch(`/production/settings/tare-weights/${form.id}`, body)
-      } else {
-        await api.post('/production/settings/tare-weights', body)
-      }
+      const res = form.id
+        ? await api.patch(`/production/settings/tare-weights/${form.id}`, body)
+        : await api.post('/production/settings/tare-weights', body)
+      // The backend reports how many existing PENDING records may now match.
+      // Detection is read-only: nothing is recalculated on save.
+      const count = Number(res.data?.pending_recalc_count || 0)
+      setNotice(count > 0 ? { settingId: res.data?.id || form.id, count } : null)
+      setRecalcResult(null)
       setShowForm(false); setForm({})
       load()
     } catch (e) {
       setFormError(e.response?.data?.detail || e.message)
+    }
+  }
+
+  const openPreview = async (settingId) => {
+    if (previewBusy) return
+    setPreviewBusy(true); setPreviewError('')
+    try {
+      const res = await api.get('/production/records/recalculation-preview', {
+        params: settingId ? { setting_id: settingId } : {},
+      })
+      setPreview(res.data || {})
+      setSelected(approvableIds(res.data))
+      setDetailRow(null)
+      setShowPreview(true)
+    } catch (e) {
+      setPreviewError(e.response?.data?.detail || e.message)
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
+
+  const toggleSelected = (id, checked) => {
+    setSelected((list) => checked ? [...list, id] : list.filter((x) => x !== id))
+  }
+
+  const approve = async () => {
+    if (!preview || selected.length === 0 || approveBusy) return
+    setApproveBusy(true); setPreviewError('')
+    try {
+      const res = await api.post('/production/records/approve-recalculation',
+        approvalBody(preview, selected))
+      setRecalcResult(res.data || {})
+      setShowPreview(false); setPreview(null); setSelected([])
+      setDetailRow(null); setNotice(null)
+      load()
+      // Refresh the Production Records tab after successful processing.
+      window.dispatchEvent(new Event('kalika:production-records-refresh'))
+    } catch (e) {
+      setPreviewError(e.response?.data?.detail || e.message)
+    } finally {
+      setApproveBusy(false)
     }
   }
 
@@ -1110,6 +1175,35 @@ export function TareWeightSettingsTab() {
     )}] : []),
   ]
 
+  const statusClass = (r) => r.status === 'ELIGIBLE'
+    ? 'bg-green-100 text-green-700'
+    : r.status === 'MANUAL_REVIEW' ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-500'
+  const previewCols = [
+    { key: '_select', label: '', render: (r) => isApprovable(r)
+      ? <input type="checkbox" className="accent-amber-500" checked={selected.includes(r.record_id)}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => toggleSelected(r.record_id, e.target.checked)} aria-label={`Select record ${r.record_id}`} />
+      : <span className="text-slate-300">—</span> },
+    { key: 'record_id', label: 'Record ID', render: (r) => <span className="font-semibold tabular-nums">{r.record_id}</span> },
+    { key: 'batch_number', label: 'Batch Number', render: (r) => <span className="text-xs">{r.batch_number || '—'}</span> },
+    { key: 'production_date', label: 'Production Date', render: (r) => <span className="tabular-nums text-xs">{r.production_date || '—'}</span> },
+    { key: 'product', label: 'Product', render: (r) => <span className="text-xs">{r.product || '—'}</span> },
+    { key: 'size', label: 'Size', render: (r) => <span className="tabular-nums">{r.size || '—'}</span> },
+    { key: 'core', label: 'Core', render: (r) => <span className="tabular-nums">{r.core ? `${fmtNum(r.core)} mm` : '—'}</span> },
+    { key: 'original_grade', label: 'Original Grade', render: (r) => <span className="text-xs">{r.original_grade || '—'}</span> },
+    { key: 'normalized_grade', label: 'Normalized Grade', render: (r) => <span className="text-xs">{r.normalized_grade || '—'}</span> },
+    { key: 'category', label: 'Category', render: (r) => <span className="text-xs">{labelOf(r.category)}</span> },
+    { key: 'gross_weight', label: 'Gross Weight', render: (r) => <span className="tabular-nums">{fmtWt(r.gross_weight)}</span> },
+    { key: 'proposed_tare', label: 'Proposed Tare', render: (r) => <span className="tabular-nums">{fmtKg(r.proposed_tare)}</span> },
+    { key: 'expected_net_weight', label: 'Expected Net', render: (r) => <span className="font-semibold text-green-700 tabular-nums">{fmtKg(r.expected_net_weight)}</span> },
+    { key: 'tare_setting_id', label: 'Tare Setting ID', render: (r) => <span className="tabular-nums">{r.tare_setting_id ?? '—'}</span> },
+    { key: 'status_label', label: 'Status', render: (r) => <Badge className={statusClass(r)} dot>{r.status_label || '—'}</Badge> },
+    { key: 'reason', label: 'Reason', render: (r) => <span className="text-xs text-slate-500">{r.reason || '—'}</span> },
+  ]
+
+  const ps = previewSummary(preview)
+  const rs = resultSummary(recalcResult)
+
   return (
     <div className="space-y-4">
       <div className="rounded-lg bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 text-sm flex items-start gap-2">
@@ -1119,8 +1213,52 @@ export function TareWeightSettingsTab() {
           <b> Net Weight = Gross Weight − Tare Weight</b>. Printing (PRK) uses the Regular Hand Grade setting — no separate PRK value. The applied tare is stored on every production record, so changing these values never alters historical records. A missing match is flagged <b>Tare Missing</b> — no zero or other value is substituted.
         </span>
       </div>
+
+      {notice && notice.count > 0 && (
+        <div className="rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-4 py-2.5 text-sm flex items-start gap-2 flex-wrap">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+          <span className="flex-1">
+            <b>{fmtNum(notice.count)}</b> existing PENDING record(s) may now match this Tare Setting.
+            Nothing has been recalculated — preview the records and approve explicitly.
+          </span>
+          <button onClick={() => openPreview(notice.settingId)} disabled={previewBusy}
+            className="btn btn-secondary btn-sm">
+            <RefreshCw size={14} /> {previewBusy ? 'Checking…' : 'Preview Pending Records'}
+          </button>
+        </div>
+      )}
+
+      {previewError && (
+        <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-4 py-2.5 text-xs">{previewError}</div>
+      )}
+
+      {recalcResult && (
+        <div className="rounded-lg bg-green-50 border border-green-200 text-green-800 px-4 py-3 text-xs">
+          <div className="font-semibold mb-1.5 flex items-center gap-1.5"><CheckCircle2 size={14} /> Processing results</div>
+          <div className="flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
+            <span>Total processed: <b>{fmtNum(rs.processed)}</b></span>
+            <span>Successfully recalculated: <b>{fmtNum(rs.success)}</b></span>
+            <span>Failed: <b>{fmtNum(rs.failed)}</b></span>
+            <span>Skipped: <b>{fmtNum(rs.skipped)}</b></span>
+            <span>Manual review required: <b>{fmtNum(rs.manualReview)}</b></span>
+          </div>
+          {failureRows(recalcResult).length > 0 && (
+            <div className="mt-2 text-red-700">
+              {failureRows(recalcResult).map((r) => (
+                <div key={r.record_id}>Record #{r.record_id} — {r.result.toLowerCase()}: {r.reason || 'no reason reported'}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       <Card title="Tare Weight Settings" subtitle="One tare weight per Film Size + Core Size — used for Net Weight calculation"
-        actions={canManage ? <button onClick={() => { setForm({ uom: 'kg', core_size_mm: '', film_width_mm: '', grade_type: 'HAND', category: 'REGULAR', is_active: true }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button> : null}>
+        actions={canManage ? <div className="flex items-center gap-2 flex-wrap">
+          <button onClick={() => openPreview(null)} disabled={previewBusy} className="btn btn-secondary">
+            <RefreshCw size={15} /> {previewBusy ? 'Checking…' : 'Preview Pending Records'}
+          </button>
+          <button onClick={() => { setForm({ uom: 'kg', core_size_mm: '', film_width_mm: '', grade_type: 'HAND', category: 'REGULAR', is_active: true }); setFormError(''); setShowForm(true) }} className="btn btn-primary"><Plus size={15} /> Add Tare Weight</button>
+        </div> : null}>
         {loading ? <Loading /> : items.length === 0
           ? <Empty text="No tare weights configured yet — records received for unconfigured sizes are flagged as Tare Missing" />
           : <Table columns={cols} data={items} keyField="id" />}
@@ -1162,6 +1300,60 @@ export function TareWeightSettingsTab() {
             <textarea value={form.notes || ''} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="input" rows={2} /></div>
           <div className="sm:col-span-2 text-[11px] text-slate-400">Duplicate effective settings (same Grade Type / Category / Film Width / Core Size) are not allowed.</div>
         </div>
+      </Modal>
+
+      <Modal open={showPreview} xwide
+        title="Preview Pending Records"
+        subtitle="Read-only check — no record or inventory changes until you approve"
+        onClose={() => { setShowPreview(false); setDetailRow(null) }}
+        footer={<>
+          <button onClick={() => { setShowPreview(false); setDetailRow(null); setPreview(null); setSelected([]) }} className="btn btn-secondary">Cancel</button>
+          <button onClick={approve} disabled={approveBusy || selected.length === 0} className="btn btn-primary">
+            {approveBusy ? 'Processing…' : `Approve & Recalculate (${selected.length})`}
+          </button>
+        </>}>
+        {previewError && <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs mb-3">{previewError}</div>}
+        <div className="rounded-lg bg-slate-50 border border-slate-200 px-4 py-2.5 text-xs text-slate-700 mb-3 flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
+          <span>Total checked: <b>{fmtNum(ps.totalChecked)}</b></span>
+          <span>Eligible: <b>{fmtNum(ps.eligible)}</b></span>
+          <span>Manual review: <b>{fmtNum(ps.manualReview)}</b></span>
+          <span>Excluded: <b>{fmtNum(ps.excluded)}</b></span>
+          <span>Total expected net weight: <b>{fmtWt(ps.totalExpectedNet)}</b></span>
+        </div>
+        <p className="text-[11px] text-slate-500 mb-2">
+          Only <b>Eligible</b> rows can be selected. Click any row to inspect its original machine payload.
+          Preview is read-only; recalculation happens only after <b>Approve &amp; Recalculate</b>.
+        </p>
+        <Table columns={previewCols} data={preview?.rows || []} keyField="record_id" dense
+          onRowClick={(r) => setDetailRow(r)}
+          empty={<Empty text="No PENDING Tare Missing records to check" />} />
+        {preview?.note && <div className="mt-2 text-xs text-amber-700">Note: {preview.note}</div>}
+      </Modal>
+
+      <Modal open={!!detailRow} title={`Record #${detailRow?.record_id ?? ''}`}
+        subtitle="Original machine data — preserved unchanged during recalculation"
+        onClose={() => setDetailRow(null)}
+        footer={<button onClick={() => setDetailRow(null)} className="btn btn-secondary">Close</button>}>
+        {detailRow && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-sm">
+            <DetailField label="Batch Number" value={detailRow.batch_number} />
+            <DetailField label="Production Date" value={detailRow.production_date} />
+            <DetailField label="Product" value={detailRow.product} />
+            <DetailField label="Size / Core" value={`${detailRow.size || '—'} / ${detailRow.core ?? '—'} mm`} />
+            <DetailField label="Original Grade" value={detailRow.original_grade} />
+            <DetailField label="Normalized Grade" value={detailRow.normalized_grade} />
+            <DetailField label="Category" value={detailRow.category} />
+            <DetailField label="Gross Weight" value={fmtWt(detailRow.gross_weight)} />
+            <DetailField label="Proposed Tare" value={fmtKg(detailRow.proposed_tare)} />
+            <DetailField label="Expected Net Weight" value={fmtKg(detailRow.expected_net_weight)} />
+            <DetailField label="Tare Setting ID" value={detailRow.tare_setting_id} />
+            <DetailField label="Status" value={detailRow.status_label} />
+            <DetailField label="Reason" value={detailRow.reason} span />
+            <DetailField label="Original machine payload" span>
+              <pre className="text-[11px] whitespace-pre-wrap break-words bg-slate-50 border border-slate-200 rounded p-2">{detailRow.raw_payload || '—'}</pre>
+            </DetailField>
+          </div>
+        )}
       </Modal>
     </div>
   )

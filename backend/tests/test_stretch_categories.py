@@ -105,13 +105,15 @@ def test_size_category_normalization():
 def test_grade_type_derivation():
     assert ws.derive_grade_type({"grade": "hg"}) == "HAND"
     assert ws.derive_grade_type({"grade": "HG"}) == "HAND"
-    assert ws.derive_grade_type({"grade": "Higher"}) == "HAND"
+    # Strict whitelist: unlisted legacy aliases and empty/unknown grades stay
+    # PENDING for manual review (centralized normalizer, no Hand fallback).
+    assert ws.derive_grade_type({"grade": "Higher"}) == "UNKNOWN"
+    assert ws.derive_grade_type({"grade": "m/g"}) == "UNKNOWN"
     assert ws.derive_grade_type({"grade": "mg"}) == "MACHINE"
     assert ws.derive_grade_type({"grade": "23"}) == "UNKNOWN"
     assert ws.derive_grade_type({"grade_type": "MACHINE"}) == "MACHINE"
-    # Backward compatibility: a missing grade keeps legacy HAND tare lookup.
-    assert ws.derive_grade_type({}) == "HAND"
-    assert ws.derive_grade_type({"grade": ""}) == "HAND"
+    assert ws.derive_grade_type({}) == "UNKNOWN"
+    assert ws.derive_grade_type({"grade": ""}) == "UNKNOWN"
 
 
 def test_regular_and_prk_share_tare():

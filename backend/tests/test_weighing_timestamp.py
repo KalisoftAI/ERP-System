@@ -36,7 +36,8 @@ def _session():
 def _payload(**kw):
     base = dict(product="Test Film 400", size="400mm", box_number="1",
                 production_date=date(2026, 11, 23), gross_weight=26.5,
-                transaction_id="TS-1")
+                # Listed alias: an absent/unknown grade now stays PENDING.
+                grade="hg", transaction_id="TS-1")
     base.update(kw)
     return WeighingTransactionIn(**base)
 

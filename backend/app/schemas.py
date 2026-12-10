@@ -1671,6 +1671,20 @@ class ManualTareIn(BaseModel):
             return None
         return str(v).strip().upper()
 
+class RecalculationApprovalIn(BaseModel):
+    """Explicit admin approval of a previously previewed recalc selection.
+
+    ``setting_id`` ties the approval to the same detection scope as the preview;
+    the backend revalidates every record before touching it.
+    """
+
+    record_ids: list[int] = Field(default_factory=list, max_length=500)
+    setting_id: Optional[int] = None
+    # Returned by the read-only preview; approval is rejected if the setting
+    # was changed between preview and approval.
+    preview_revision: Optional[str] = None
+
+
 class BridgeHeartbeatQueueIn(BaseModel):
     """Queue counters exactly as reported by the Bridge's SQLite store."""
 

@@ -68,7 +68,7 @@ def _common_product(db):
 
 
 def _payload(**kw):
-    base = dict(product="Stretch Film 400", size="400mm", grade="Higher",
+    base = dict(product="Stretch Film 400", size="400mm", grade="hg",
                 micron="4500", production_date=date(2026, 11, 2),
                 box_number="1", gross_weight=26.5, remark="")
     base.update(kw)
