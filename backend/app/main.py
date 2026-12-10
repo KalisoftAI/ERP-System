@@ -5,9 +5,9 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 
@@ -105,6 +105,13 @@ _COLUMN_MIGRATIONS = [
     ("audit_logs", "updated_count", "INTEGER DEFAULT 0"),
     ("audit_logs", "failed_count", "INTEGER DEFAULT 0"),
     ("dispatch_lines", "schedule_qty", "DOUBLE PRECISION"),
+    ("users", "failed_login_count", "INTEGER DEFAULT 0"),
+    ("users", "locked_until", "TIMESTAMP"),
+    ("users", "last_login_at", "TIMESTAMP"),
+    ("users", "last_login_ip", "VARCHAR(64) DEFAULT ''"),
+    ("users", "auth_provider", "VARCHAR(20) DEFAULT 'password'"),
+    ("users", "sso_subject", "VARCHAR(255)"),
+    ("users", "password_changed_at", "TIMESTAMP"),
 ]
 
 # Internal stock locations seeded as Plants (Main Store = plant_id NULL).
@@ -117,6 +124,7 @@ def _ensure_columns() -> None:
             conn.execute(
                 text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl}")
             )
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_sso_subject ON users (sso_subject)"))
         # Backfill derived fields ONLY where never computed (idempotent); existing
         # historical values are left untouched.
         conn.execute(text(
@@ -408,18 +416,39 @@ app = FastAPI(
     title="Kalika Enterprises ERP",
     description="Manufacturing + B2B trading ERP for Kalika Enterprises.",
     version="1.0.0",
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
-# CORS — allow production frontend URL + localhost for dev
+# CORS — production origins come from settings/env; localhost only in DEBUG.
 _extra_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
-_cors = list({*settings.CORS_ORIGINS, *_extra_origins, "http://localhost:5173", "http://127.0.0.1:5173"})
+_local_origins = ["http://localhost:5173", "http://127.0.0.1:5173"] if settings.DEBUG else []
+_cors = list({*settings.CORS_ORIGINS, *_extra_origins, *_local_origins})
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
+
+
+@app.middleware("http")
+async def upload_size_guard(request: Request, call_next):
+    """Reject oversized multipart uploads before they are read into memory."""
+    if request.method in ("POST", "PUT", "PATCH"):
+        length = request.headers.get("content-length")
+        if length:
+            try:
+                if int(length) > settings.UPLOAD_MAX_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Uploaded file is too large"},
+                    )
+            except ValueError:
+                pass
+    return await call_next(request)
 
 
 def _infer_request_intent(method: str, path: str) -> str:
@@ -701,7 +730,7 @@ async def spa_html_navigation(request: Request, call_next):
         content_type = response.headers.get("content-type", "")
         # Browser navigations ask for HTML. If the router treated the URL as an
         # authenticated API call and returned 401/404/JSON, serve the SPA instead.
-        if response.status_code in (401, 404):
+        if response.status_code in (401, 404) and "text/html" in accept:
             index = _FRONTEND_DIST / "index.html"
             if index.exists():
                 log.info("SPA fallback for %s (status %s)", path, response.status_code)

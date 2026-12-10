@@ -1,0 +1,71 @@
+HARDWARE SCAN RESULTS — ACTUAL OBSERVATIONS ONLY
+Generated: 2026-12-10T04:04:03.0652810Z (UTC)
+Host: DESKTOP-O30AT1L / Windows PowerShell 5.1
+Branch: feat/hardware-discovery-hy4flash
+
+RESULT: NO REAL BARCODE SCAN WAS CAPTURED. No ASCII, HEX or raw-byte sample exists.
+This file deliberately contains no invented timestamps, suffixes or frame lengths.
+
+=== 1. USB / serial devices ===
+FTDI USB Serial Port (COM3)
+  VID/PID: 0403:6001
+  PnP status: Unknown, Problem 45 (not currently connected)
+  Open via System.IO.Ports.SerialPort: FAILED — "The port 'COM3' does not exist."
+  Bytes read (4 s probe, 9600,8,N,1): 0
+  NOTE: 9600,8,N,1 was a probe setting only, not an active setting.
+
+CH340 USB-SERIAL (COM4)
+  VID/PID: 1A86:7523
+  PnP status: Unknown, Problem 45 (not currently connected)
+  Open via System.IO.Ports.SerialPort: FAILED — "The port 'COM4' does not exist."
+  Bytes read (4 s probe, 9600,8,N,1): 0
+
+Native port: COM1 (OK). [System.IO.Ports.SerialPort]::GetPortNames() = COM1 only.
+
+=== 2. USR-TCP232-302 gateway ===
+Expected IP: 192.168.0.7 (from bridge/README.md)
+Expected MAC: D4:AD:20:DB:E8:C9 (label reference, not observed on this network)
+Mode: TCP Server (from bridge/README.md)
+ICMP: "Reply from 203.192.198.237: TTL expired in transit" — no direct gateway reply.
+ARP cache: no entry for 192.168.0.7.
+Local IPv4 192.168.* adapters: none found.
+TCP connect probes (300 ms each): 23=False, 80=False, 443=False, 1024=False,
+  5000=False, 8000=False, 9000=False, 10001=False, 20000=False.
+ACTUAL TCP PORT: NOT DISCOVERED. No port was assumed. bridge/.env.example correctly
+leaves DEVICE_PORT empty; it must be read from the USR utility when the device is attached.
+
+=== 3. Barcode scanner interface ===
+HID Keyboard Devices observed:
+  VID_413C:2113 (Unknown and OK instances)
+  VID_0483:0011 (OK)
+  VID_1A2C:2124 (Unknown and OK instances)
+None identifies as a barcode scanner. No keyboard-wedge scan session was performed.
+Interface result: UNCONFIRMED (USB HID or serial cannot be distinguished without a scan).
+
+=== 4. Manual configuration options supplied in the request ===
+Baud rates: 4800, 9600, 19200, 38400, 57600, 115200
+Keyboard layouts: USA, UK, French
+Suffixes: Enter, Enter + Line Feed, Cancel
+Symbologies: Code 39, EAN-8, EAN-13, UPC-A, UPC-E, Code 93, Code 128, Codabar,
+  Interleaved 2 of 5, Industrial 25, MSI, Plessey, Code 11, Matrix 2 of 5,
+  Postcode 25, Aviation 25, GS1 Omni-directional, GS1 Limited.
+These are CONFIGURATION-barcode options from a manual, NOT active settings and NOT
+product scan data. They must not be treated as evidence of a captured barcode.
+
+=== 5. Scan capture results ===
+ASCII samples: none
+HEX samples: none
+Raw bytes: none
+Timestamps of real scans: none
+Frame lengths: none
+Suffixes observed: none
+Repeated scans: not captured
+Partial / aborted scans: not captured
+
+=== 6. Required operator action ===
+1. Attach the physical scanner and gateway; confirm VID/PID and interface.
+2. Read the USR Local Port Number from the USR utility; do not use 9000 as a default.
+3. Run bridge/capture_serial.ps1 during a real scan session (or a HID-wedge reader once approved).
+4. Capture one scan, a repeated scan and a partial scan; save the JSONL output.
+5. Human-review the samples before approving FRAME_REGEX / FIELD_MAP.
+Until then: PARSER_MODE=raw and DRY_RUN=true.

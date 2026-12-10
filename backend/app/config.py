@@ -36,6 +36,20 @@ class Settings(BaseSettings):
     SESSION_INACTIVITY_MINUTES: int = 30
     ACCESS_TOKEN_NAME: str = "kalika_access"
 
+    # ---- OAuth / SSO (Google OIDC) ----
+    SSO_ENABLED: bool = False
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_OIDC_ISSUER: str = "https://accounts.google.com"
+    GOOGLE_REDIRECT_URI: str = ""
+    OAUTH_STATE_TTL_SECONDS: int = 600
+
+    # ---- Security hardening ----
+    LOGIN_MAX_FAILURES: int = 5
+    LOGIN_LOCKOUT_MINUTES: int = 15
+    PASSWORD_MIN_LENGTH: int = 10
+    UPLOAD_MAX_BYTES: int = 10 * 1024 * 1024
+
     # ---- GCS ----
     GCS_BUCKET: str = "kalisoftai-datahub"
     GCS_EXCEL_FILE: str = "Kalika_inventory/Daily Report Aug-26.xlsx"
@@ -59,7 +73,7 @@ class Settings(BaseSettings):
     GCS_LOG_PREFIX: str = "Kalika_inventory/Logs"
     GCS_LOG_UPLOAD_INTERVAL_SECONDS: int = 60
 
-    CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    CORS_ORIGINS: list[str] = []
 
     # ---- Email (Gmail SMTP) ----
     MAIL_ENABLED: bool = False

@@ -375,6 +375,8 @@ def receive_machine_heartbeat(
         device_mac=body.device_mac,
         device_host=body.device_host,
         device_port=body.device_port,
+        com_port=body.com_port,
+        scanner_interface=body.scanner_interface,
         parser_mode=body.parser_mode,
         dry_run=body.dry_run,
         gcs_upload_enabled=body.gcs_upload_enabled,

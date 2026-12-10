@@ -65,3 +65,55 @@ def download_excel(dest: Path | None = None) -> Path:
         raise FileNotFoundError(f"gs://{settings.GCS_BUCKET}/{settings.GCS_EXCEL_FILE} not found")
     blob.download_to_filename(str(dest))
     return dest
+
+
+def upload_file_to_gcs(
+    local_path: Path | str,
+    target_blob_path: str,
+    bucket_name: str | None = None,
+) -> str:
+    """Upload a local file to GCS and return the gs:// URI.
+
+    Defaults to settings.GCS_BUCKET or bucket parsed from URI / argument.
+    """
+    path = Path(local_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Local file does not exist: {path}")
+
+    if not _GCS_AVAILABLE:
+        raise RuntimeError("google-cloud-storage not installed")
+
+    bucket = bucket_name or settings.GCS_BUCKET
+    client = storage.Client()
+    b = client.bucket(bucket)
+    blob = b.blob(target_blob_path)
+    blob.upload_from_filename(str(path))
+    uri = f"gs://{bucket}/{target_blob_path}"
+    logger.info("Uploaded %s to %s", path, uri)
+    return uri
+
+
+def upload_dataset_to_gcs(
+    source_dir_or_file: Path | str,
+    target_prefix: str = "kalika_enterprises/ERP-V1",
+    bucket_name: str | None = None,
+) -> list[str]:
+    """Upload data files/directories to GCS under target_prefix (e.g. kalika_enterprises/ERP-V1)."""
+    p = Path(source_dir_or_file)
+    if not p.exists():
+        raise FileNotFoundError(f"Source path not found: {p}")
+
+    bucket = bucket_name or settings.GCS_BUCKET
+    uploaded_uris: list[str] = []
+
+    if p.is_file():
+        dest_blob = f"{target_prefix.rstrip('/')}/{p.name}"
+        uploaded_uris.append(upload_file_to_gcs(p, dest_blob, bucket))
+    elif p.is_dir():
+        for file_path in p.rglob("*"):
+            if file_path.is_file():
+                rel = file_path.relative_to(p).as_posix()
+                dest_blob = f"{target_prefix.rstrip('/')}/{rel}"
+                uploaded_uris.append(upload_file_to_gcs(file_path, dest_blob, bucket))
+
+    return uploaded_uris

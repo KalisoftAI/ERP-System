@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Lock, User, ShieldCheck, Boxes, Truck, ChartBar, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
+import api from '../lib/api'
 
 export default function Login() {
   const { login } = useAuth()
@@ -21,6 +22,19 @@ export default function Login() {
       navigate('/', { replace: true })
     } catch (err) {
       setError(err.response?.data?.detail || 'Login failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const onSso = async () => {
+    setError('')
+    setLoading(true)
+    try {
+      const { data } = await api.get('/auth/sso/url')
+      window.location.assign(data.url)
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Google SSO is not available')
     } finally {
       setLoading(false)
     }
@@ -126,6 +140,19 @@ export default function Login() {
               {loading ? (
                 <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />Signing in…</span>
               ) : 'Sign in'}
+            </button>
+            <div className="relative my-2 flex items-center gap-3">
+              <div className="h-px flex-1 bg-slate-200" />
+              <span className="text-xs text-slate-400">or</span>
+              <div className="h-px flex-1 bg-slate-200" />
+            </div>
+            <button
+              type="button"
+              onClick={onSso}
+              disabled={loading}
+              className="w-full py-3 rounded-lg border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              Sign in with Google SSO
             </button>
             <p className="text-center text-xs text-slate-400">Kalika Industries · ERP</p>
           </form>
