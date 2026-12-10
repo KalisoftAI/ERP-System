@@ -1,0 +1,23 @@
+# Local Bridge configuration (may contain live credentials)
+config.toml
+config.local.toml
+*.token
+*.token.txt
+token.dpapi.b64
+
+# Local runtime data
+data/
+logs/
+*.sqlite3
+*.db
+
+# Python cache / local virtualenv
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Logs
+*.log
+
+# config.example.toml is the tracked template and must stay committed.

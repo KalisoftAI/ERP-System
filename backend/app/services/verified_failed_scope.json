@@ -1,0 +1,11 @@
+{
+  "source": "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\phase1_verification.json",
+  "verified_at": "2026-12-05",
+  "potentially_retryable_ids": [22, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+  "manual_review_ids": [23, 108, 118],
+  "manual_review_reasons": {
+    "23": "Ambiguous grade '23'; no Machine Grade 1.2 kg setting exists",
+    "108": "Box conflict with production record 87",
+    "118": "Gross 0.875 kg below tare 4.5 kg"
+  }
+}

@@ -10,7 +10,7 @@ from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger, Boolean, Date, DateTime, Enum, Float, ForeignKey, Index,
-    Integer, Numeric, String, Text, UniqueConstraint, event,
+    Integer, Numeric, String, Text, UniqueConstraint, event, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -1130,7 +1130,7 @@ class QuotationLine(Base):
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), nullable=True, index=True)
 
     item_code: Mapped[str] = mapped_column(String(120), default="")
-    description: Mapped[str] = mapped_column(String(500), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
     hsn_code: Mapped[str] = mapped_column(String(60), default="")
     quantity: Mapped[float] = mapped_column(Numeric(14, 3), default=0)
     uom: Mapped[str] = mapped_column(String(30), default="")
@@ -1254,24 +1254,92 @@ class PRNLine(Base):
     plant: Mapped[Plant | None] = relationship()
 
 
+class StandardSize(Base):
+    """Standard sheet/roll size master.
+
+    Kept separate from Product/Inventory; the optional product_id link only
+    references an existing item and never creates or edits one. Tare weights are
+    nullable because the source sheet leaves them unspecified; gross weight is
+    text so ranges such as "26-27" and units are preserved verbatim.
+    """
+
+    __tablename__ = "standard_sizes"
+    __table_args__ = (Index("ix_standard_sizes_size", "size_inches", "size_mm"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    size_inches: Mapped[float | None] = mapped_column(Float, nullable=True)
+    size_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    number_of_rolls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tare_weight_6mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tare_weight_10mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tare_weight_12mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gross_weight: Mapped[str] = mapped_column(String(120), default="")
+    item_code: Mapped[str] = mapped_column(String(80), default="", index=True)
+    material_description: Mapped[str] = mapped_column(Text, default="")
+    paper_core_weight: Mapped[str] = mapped_column(String(120), default="")
+    status: Mapped[str] = mapped_column(String(30), default="Active", index=True)
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    product_id: Mapped[int | None] = mapped_column(
+        ForeignKey("products.id"), nullable=True, index=True
+    )
+    created_by: Mapped[str] = mapped_column(String(160), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_by: Mapped[str] = mapped_column(String(160), default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    product: Mapped[Product | None] = relationship()
+
+
 # ---------------------------------------------------------------------------
 # Production Records (box-wise) + Weighing Machine integration (additive)
 # ---------------------------------------------------------------------------
 class TareWeightSetting(Base):
-    """Configured Less/Tare weight per Size (e.g. "400mm" -> 5 kg).
+    """Configured Less/Tare weight per Film Size + Core Size.
+
+    ``size`` is the FILM size printed on the packing slip (e.g. "500" = 500 mm).
+    ``core_size_mm`` is derived separately from the product suffix (S=6, M=8,
+    L=10, XL=12). Both are needed: 500 mm film with a 6 mm core and 500 mm film
+    with a 10 mm core have DIFFERENT tare weights. NULL core means a legacy
+    setting created before core sizes existed — it is only used when a
+    transaction carries no core size; it is NEVER a fallback for a missing
+    core-specific setting.
 
     The applied tare is copied onto each ProductionRecord at capture time, so
     editing a setting later NEVER changes historical Net Weight calculations.
     """
 
     __tablename__ = "tare_weight_settings"
+    __table_args__ = (
+        # Uniqueness is grade-aware: (grade_type, category, film_width_mm,
+        # core_size_mm) for active rows with a known width. The legacy
+        # UniqueConstraint on (size, core_size_mm) was retired by migration
+        # 2026_12_09_tare_effective_scope.py; keeping it here would re-introduce
+        # the rule on freshly created databases, where a Machine/Maxion/SP row
+        # legitimately reuses the same printed size text as a Hand Grade row.
+        Index(
+            "uq_tare_weight_settings_effective_active",
+            "grade_type", "category", "film_width_mm", "core_size_mm",
+            unique=True,
+            postgresql_where=text("is_active = true AND film_width_mm IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    size: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    size: Mapped[str] = mapped_column(String(60), index=True)
+    core_size_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     tare_weight: Mapped[float] = mapped_column(Float, default=0)
     uom: Mapped[str] = mapped_column(String(20), default="kg")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Effective tare key. ``size`` keeps the original printed/config text for
+    # audit. ``film_width_mm`` is the normalized numeric film width used for
+    # category-aware lookup. Existing rows are backfilled as HAND / REGULAR by
+    # the additive migration; no existing tare value is changed.
+    grade_type: Mapped[str] = mapped_column(String(20), default="HAND", index=True)
+    category: Mapped[str] = mapped_column(String(30), default="REGULAR", index=True)
+    film_width_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     created_by: Mapped[str] = mapped_column(String(160), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_by: Mapped[str] = mapped_column(String(160), default="")
@@ -1350,6 +1418,51 @@ class WeighingTransaction(Base):
     production_record_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Exact weighing instant (UTC naive) and provenance. Set once at receive;
+    # retries, recovery and ERP sync only read these columns.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
+    production_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    gross_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class BridgeHeartbeat(Base):
+    """Latest self-reported status of the standalone office-PC Windows Bridge.
+
+    One current row per ``bridge_id``, upserted by the authenticated
+    ``POST /production/machine/bridge/heartbeat`` endpoint. This table NEVER
+    stores credentials, raw weighing frames or transaction payloads — only
+    operational health metadata used by the Machine Integration dashboard.
+    Timestamps are stored UTC-naive, like the rest of the ERP.
+    """
+
+    __tablename__ = "bridge_heartbeats"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bridge_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    bridge_version: Mapped[str] = mapped_column(String(40), default="")
+    # Instant (UTC) at which the ERP accepted the latest heartbeat.
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    service_running: Mapped[bool] = mapped_column(Boolean, default=False)
+    tcp_listener_running: Mapped[bool] = mapped_column(Boolean, default=False)
+    tcp_host: Mapped[str] = mapped_column(String(60), default="")
+    tcp_port: Mapped[int] = mapped_column(Integer, default=0)
+    # JSON array of currently connected TCP client IPs (e.g. the converter).
+    connected_client_ips: Mapped[str] = mapped_column(Text, default="[]")
+    last_frame_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_weight_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_erp_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    queue_pending: Mapped[int] = mapped_column(Integer, default=0)
+    queue_in_flight: Mapped[int] = mapped_column(Integer, default=0)
+    queue_failed: Mapped[int] = mapped_column(Integer, default=0)
+    queue_review: Mapped[int] = mapped_column(Integer, default=0)
+    queue_total: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
 
 
 class ProductionRecord(Base):
@@ -1369,16 +1482,35 @@ class ProductionRecord(Base):
     barcode: Mapped[str | None] = mapped_column(String(160), unique=True, nullable=True, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     product_name: Mapped[str] = mapped_column(String(500), default="")
+    # Exact PLU printed on the sticker. This is authoritative for operator
+    # displays/exports; Product Master model is kept only as a fallback.
+    machine_plu_name: Mapped[str] = mapped_column(String(500), default="")
     size: Mapped[str] = mapped_column(String(60), default="", index=True)
+    # Core size used for the tare lookup at capture time (S=6, M=8, L=10,
+    # XL=12 mm). Stored so Retry Sync reuses the SAME key and can never pick up
+    # a different core's tare. NULL = legacy/manual record without core info.
+    core_size_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     grade: Mapped[str] = mapped_column(String(60), default="")
+    # HAND / MACHINE / UNKNOWN. UNKNOWN never silently uses a Hand Grade tare.
+    grade_type: Mapped[str] = mapped_column(String(20), default="", index=True)
+    # REGULAR / PRINTING / MAXION / SP.
+    category: Mapped[str] = mapped_column(String(30), default="", index=True)
+    # Numeric film width extracted from the original sticker size text.
+    film_width_mm: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     micron: Mapped[str] = mapped_column(String(30), default="")
     production_date: Mapped[date] = mapped_column(Date, index=True, default=date.today)
+    # Mirrors the anchored weighing instant from WeighingTransaction. Stored on
+    # the permanent record so Gross/Tare/Net always carry the same time.
+    weighed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    weighed_at_source: Mapped[str] = mapped_column(String(30), default="", index=True)
     gross_weight: Mapped[float] = mapped_column(Float, default=0)
     # Applied tare snapshot (NULL = not configured yet — record kept, clearly flagged)
     tare_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
     tare_weight_setting_id: Mapped[int | None] = mapped_column(
         ForeignKey("tare_weight_settings.id"), nullable=True
     )
+    # SETTING / MANUAL / LEGACY. Empty means the tare came from an older path.
+    tare_source: Mapped[str] = mapped_column(String(20), default="")
     net_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
     remark: Mapped[str] = mapped_column(Text, default="")
     machine_transaction_id: Mapped[int | None] = mapped_column(

@@ -1,23 +1,27 @@
-"""Weighing-machine integration layer (PREPARATION ONLY).
+"""Weighing machine integration service.
 
-Design contract with the future machine integration:
+Design principles:
+  * Receive-only: the ERP accepts data pushed by machines / bridges /
+    technician simulation tools. It never sends commands, controls hardware,
+    or depends on a live connection to operate.
+  * Extensible transport interface: Serial (RS232/USB), TCP/IP socket, Vendor
+    REST API, and Simulation.
+  * No fake connectivity: configuring RS232 / TCP-IP / Vendor API stores the
+    connection parameters as AWAITING_CONFIGURATION until a real adapter is
+    implemented and a technician provides the model, protocol and sample data.
 
-  * The weighing machine continues to operate independently — it handles data
-    entry, weighing and printing of the Packing Slip. The ERP never controls
-    the machine and never generates or triggers printing.
-  * Machine data arrives as *weighing transactions* matching the standard
-    internal schema (`schemas.WeighingTransactionIn`). All payloads — real,
-    simulated or manual — flow through the same business pipeline
-    (`services.weighing_service.ingest_weighing_transaction`).
-  * Machine-specific communication is isolated in this module behind the
-    `MachineAdapter` interface, so RS232, USB Serial, Ethernet/TCP-IP or a
-    vendor API/SDK can each be implemented later WITHOUT touching Production
-    business logic.
+We do NOT guess the machine's baud rate, protocol, COM port, or data format.
+Those details must be provided by the machine technician before enabling a
+real adapter.
 
-NO actual COM port, IP address, TCP port, baud rate, protocol or vendor API is
-assumed. Real transports raise `NotImplementedError` until the machine
-technician provides: machine model, communication protocol, port details and a
-sample data format.
+For production deployment:
+  1. A standalone local bridge service (Python / C# / Node) running on the
+     factory-floor PC attached to the scale reads COM/Ethernet/USB data.
+  2. The bridge parses the scale's raw ASCII string (e.g. "ST,GS,+0026.50kg").
+  3. The bridge POSTs the standard JSON payload to `/production/machine/transactions`
+     or sends it over HTTPS/mTLS with a preshared API key.
+  4. The technician only needs to provide: scale model, protocol manual and a
+     sample data format.
 
 A clearly labelled SIMULATION mode exists to demonstrate the ERP receiving
 workflow end-to-end; it never claims a real machine is connected.
@@ -25,7 +29,7 @@ workflow end-to-end; it never claims a real machine is connected.
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -90,15 +94,15 @@ def validate_config(connection_type: str, config: dict | None) -> None:
             raise ValueError("baud_rate must be a positive integer") from None
         if baud <= 0:
             raise ValueError("baud_rate must be a positive integer")
-        if int(values["data_bits"]) not in (7, 8):
+        if int(values.get("data_bits", 8)) not in (7, 8):
             raise ValueError("data_bits must be 7 or 8")
-        if str(values["parity"]).upper() not in ("NONE", "EVEN", "ODD"):
+        if str(values.get("parity", "NONE")).upper() not in ("NONE", "EVEN", "ODD"):
             raise ValueError("parity must be NONE, EVEN or ODD")
-        if int(values["stop_bits"]) not in (1, 2):
+        if int(values.get("stop_bits", 1)) not in (1, 2):
             raise ValueError("stop_bits must be 1 or 2")
-        if str(values["flow_control"]).upper() not in ("NONE", "RTS_CTS", "XON_XOFF"):
+        if str(values.get("flow_control", "NONE")).upper() not in ("NONE", "RTS_CTS", "XON_XOFF"):
             raise ValueError("flow_control must be NONE, RTS_CTS or XON_XOFF")
-        if str(values["delimiter"]).upper() not in ("CR", "LF", "CRLF"):
+        if str(values.get("delimiter", "CRLF")).upper() not in ("CR", "LF", "CRLF"):
             raise ValueError("delimiter must be CR, LF or CRLF")
     elif ctype == "TCP_IP":
         try:
@@ -343,14 +347,21 @@ def build_simulation_payload(overrides: dict[str, Any] | None = None) -> dict[st
     Micron / Date / Gross Weight / Barcode / Remark) and are always labelled
     as simulation data.
     """
+    # Aware UTC: the schema normalizes naive input as IST, so simulation must
+    # not let its own generation time be shifted by five and a half hours.
+    generated_at = datetime.now(timezone.utc)
     payload: dict[str, Any] = {
         "product": "TEST",
         "size": "400mm",
-        "grade": "Higher",
+        # Listed alias only (HG/h/Hand). Legacy "Higher" is no longer an alias:
+        # unknown grades must stay PENDING for manual review.
+        "grade": "hg",
         "micron": "4500",
         "production_date": date.today().isoformat(),
         "box_number": "1",
-        "barcode": f"SIM-{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}",
+        "weighed_at": generated_at,
+        "weighed_at_source": "SIMULATION",
+        "barcode": f"SIM-{generated_at.strftime('%Y%m%d%H%M%S%f')}",
         # The reference slip prints 1.000 kg (a machine test print); the demo
         # uses a realistic box gross so Net = Gross - Tare stays positive.
         "gross_weight": 26.5,

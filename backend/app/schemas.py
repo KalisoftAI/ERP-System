@@ -1,7 +1,7 @@
 """Pydantic schemas for request/response validation."""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -1187,7 +1187,7 @@ class QuotationLineIn(BaseModel):
     id: Optional[int] = None
     product_id: Optional[int] = None
     item_code: str = ""
-    description: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1)
     hsn_code: str = ""
     quantity: float = Field(gt=0)
     uom: str = ""
@@ -1441,25 +1441,113 @@ class PRNFulfillmentIn(BaseModel):
     purchase_remarks: str = Field(default="", max_length=4000)
 
 
+# ------------------------- Standard Size Master -------------------------
+class StandardSizeBase(BaseModel):
+    size_inches: Optional[float] = Field(default=None, ge=0)
+    size_mm: Optional[float] = Field(default=None, ge=0)
+    number_of_rolls: Optional[int] = Field(default=None, ge=0)
+    tare_weight_6mm: Optional[float] = Field(default=None, ge=0)
+    tare_weight_10mm: Optional[float] = Field(default=None, ge=0)
+    tare_weight_12mm: Optional[float] = Field(default=None, ge=0)
+    gross_weight: str = Field(default="", max_length=120)
+    item_code: str = Field(default="", max_length=80)
+    material_description: str = Field(default="", max_length=4000)
+    paper_core_weight: str = Field(default="", max_length=120)
+    status: Literal["Active", "Inactive"] = "Active"
+    remarks: str = Field(default="", max_length=4000)
+    product_id: Optional[int] = None
+
+
+class StandardSizeCreate(StandardSizeBase):
+    confirm_duplicate: bool = False
+
+    @model_validator(mode="after")
+    def _require_size(self):
+        if self.size_inches is None and self.size_mm is None:
+            raise ValueError("Enter at least one of Size in Inches or Size in MM")
+        return self
+
+
+class StandardSizeUpdate(BaseModel):
+    size_inches: Optional[float] = Field(default=None, ge=0)
+    size_mm: Optional[float] = Field(default=None, ge=0)
+    number_of_rolls: Optional[int] = Field(default=None, ge=0)
+    tare_weight_6mm: Optional[float] = Field(default=None, ge=0)
+    tare_weight_10mm: Optional[float] = Field(default=None, ge=0)
+    tare_weight_12mm: Optional[float] = Field(default=None, ge=0)
+    gross_weight: Optional[str] = Field(default=None, max_length=120)
+    item_code: Optional[str] = Field(default=None, max_length=80)
+    material_description: Optional[str] = Field(default=None, max_length=4000)
+    paper_core_weight: Optional[str] = Field(default=None, max_length=120)
+    status: Optional[Literal["Active", "Inactive"]] = None
+    remarks: Optional[str] = Field(default=None, max_length=4000)
+    product_id: Optional[int] = None
+    confirm_duplicate: bool = False
+
+
+class StandardSizeOut(StandardSizeBase, ORMModel):
+    id: int
+    created_by: str = ""
+    created_at: datetime
+    updated_by: str = ""
+    updated_at: datetime
+    product: Optional[ProductOut] = None
+
+
 # ------------------------- Production Records (weighing machine) -------------------------
 class TareWeightSettingIn(BaseModel):
     size: str = Field(min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     tare_weight: float = Field(gt=0)
     uom: str = Field(default="kg", max_length=20)
     notes: str = ""
+    grade_type: Literal["HAND", "MACHINE"] = "HAND"
+    category: Literal["REGULAR", "PRINTING", "MAXION", "SP"] = "REGULAR"
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    is_active: bool = True
 
     @field_validator("size", mode="before")
     @classmethod
     def _strip_size(cls, v):
         return " ".join(str(v or "").split()).strip()
 
+    @field_validator("core_size_mm", "film_width_mm", mode="before")
+    @classmethod
+    def _blank_core_to_none(cls, v):
+        if v is None or v == "":
+            return None
+        return v
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        return str(v or "").strip().upper()
+
 
 class TareWeightSettingUpdate(BaseModel):
     size: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     tare_weight: Optional[float] = Field(default=None, gt=0)
     uom: Optional[str] = Field(default=None, max_length=20)
     is_active: Optional[bool] = None
     notes: Optional[str] = None
+    grade_type: Optional[Literal["HAND", "MACHINE"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+
+    @field_validator("core_size_mm", "film_width_mm", mode="before")
+    @classmethod
+    def _blank_core_to_none(cls, v):
+        if v is None or v == "":
+            return None
+        return v
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
 
 
 class WeighingTransactionIn(BaseModel):
@@ -1476,6 +1564,9 @@ class WeighingTransactionIn(BaseModel):
     product: str = Field(default="", max_length=500)   # product/model text from the machine
     item_code: str = Field(default="", max_length=120)
     size: str = Field(min_length=1, max_length=60)
+    # Film size is `size`; core size is derived from the product suffix and
+    # carried here so the tare lookup uses BOTH keys. Never guessed from size.
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
     grade: str = Field(default="", max_length=60)
     micron: str = Field(default="", max_length=30)
     production_date: date = Field(default_factory=date.today)
@@ -1485,6 +1576,11 @@ class WeighingTransactionIn(BaseModel):
     remark: str = ""
     transaction_id: Optional[str] = Field(default=None, max_length=120)
     machine_id: str = Field(default="", max_length=80)
+    # Exact weighing instant in UTC (stored naive, like the rest of the ERP).
+    # When absent the ERP records its receive time; when present it is NEVER
+    # replaced by sync/API submission time. Naive input is interpreted as IST.
+    weighed_at: Optional[datetime] = None
+    weighed_at_source: str = Field(default="", max_length=30)
 
     @field_validator("product", "item_code", "size", "grade", "micron", "box_number", mode="before")
     @classmethod
@@ -1496,6 +1592,32 @@ class WeighingTransactionIn(BaseModel):
     def _blank_to_none(cls, v):
         s = (v or "").strip() if isinstance(v, str) else v
         return s or None
+
+    @field_validator("weighed_at", mode="before")
+    @classmethod
+    def _parse_weighed_at(cls, v):
+        if v is None or v == "":
+            return None
+        if isinstance(v, str):
+            text = v.strip()
+            if not text:
+                return None
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return v
+
+    @field_validator("weighed_at", mode="after")
+    @classmethod
+    def _weighed_at_as_utc(cls, v):
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        return v.astimezone(timezone.utc).replace(tzinfo=None)
+
+    @field_validator("weighed_at_source", mode="before")
+    @classmethod
+    def _upper_weighing_source(cls, v):
+        return str(v or "").strip().upper()[:30]
 
 
 class MachineConfigIn(BaseModel):
@@ -1576,3 +1698,137 @@ class MachineHeartbeatIn(BaseModel):
     @classmethod
     def _upper_heartbeat_status(cls, v):
         return str(v or "DISCONNECTED").strip().upper()
+
+
+class ProductionRecordUpdate(BaseModel):
+    """Safe editable fields for an existing box-wise production record.
+
+    Net Weight / inventory changes are applied by the backend with reversal and
+    exactly-once reposting; callers never post stock directly.
+    """
+
+    product_name: Optional[str] = Field(default=None, max_length=500)
+    machine_plu_name: Optional[str] = Field(default=None, max_length=500)
+    size: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
+    grade: Optional[str] = Field(default=None, max_length=60)
+    grade_type: Optional[Literal["HAND", "MACHINE", "UNKNOWN"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    micron: Optional[str] = Field(default=None, max_length=30)
+    production_date: Optional[date] = None
+    box_number: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    barcode: Optional[str] = Field(default=None, max_length=160)
+    gross_weight: Optional[float] = Field(default=None, gt=0)
+    tare_weight: Optional[float] = Field(default=None, ge=0)
+    remark: Optional[str] = None
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
+
+
+class ManualTareIn(BaseModel):
+    """Operator-supplied tare for a Tare Missing record."""
+
+    tare_weight: float = Field(gt=0)
+    save_for_future: bool = False
+    notes: str = ""
+    grade_type: Optional[Literal["HAND", "MACHINE"]] = None
+    category: Optional[Literal["REGULAR", "PRINTING", "MAXION", "SP"]] = None
+    film_width_mm: Optional[int] = Field(default=None, ge=1)
+    core_size_mm: Optional[int] = Field(default=None, ge=1, le=100)
+
+    @field_validator("grade_type", "category", mode="before", check_fields=False)
+    @classmethod
+    def _upper_choice(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
+
+
+class RecalculationApprovalIn(BaseModel):
+    """Explicit admin approval of a previously previewed recalc selection.
+
+    ``setting_id`` ties the approval to the same detection scope as the preview;
+    the backend revalidates every record before touching it.
+    """
+
+    record_ids: list[int] = Field(default_factory=list, max_length=500)
+    setting_id: Optional[int] = None
+    # Returned by the read-only preview; approval is rejected if the setting
+    # was changed between preview and approval.
+    preview_revision: Optional[str] = None
+
+
+class BridgeHeartbeatQueueIn(BaseModel):
+    """Queue counters exactly as reported by the Bridge's SQLite store."""
+
+    pending: int = Field(default=0, ge=0)
+    in_flight: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    review: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
+
+
+class BridgeHeartbeatIn(BaseModel):
+    """Health payload sent by the standalone Windows Bridge.
+
+    Receive-only monitoring: accepting a heartbeat NEVER creates weighing
+    transactions, production records or stock movements. All instants are
+    UTC; aware input is normalized to UTC-naive (ERP storage convention) and
+    naive input is treated as already-UTC.
+    """
+
+    bridge_version: str = Field(default="", max_length=40)
+    service_running: bool = False
+    tcp_listener_running: bool = False
+    tcp_host: str = Field(default="", max_length=60)
+    tcp_port: int = Field(default=0, ge=0, le=65535)
+    connected_client_ips: list[str] = Field(default_factory=list, max_length=32)
+    last_frame_received_at: Optional[datetime] = None
+    last_weight_received_at: Optional[datetime] = None
+    last_successful_erp_sync_at: Optional[datetime] = None
+    queue: BridgeHeartbeatQueueIn = Field(default_factory=BridgeHeartbeatQueueIn)
+
+    @field_validator("connected_client_ips", mode="before")
+    @classmethod
+    def _normalize_client_ips(cls, v):
+        if not isinstance(v, (list, tuple)):
+            return []
+        out: list[str] = []
+        for item in v:
+            ip = str(item or "").strip()[:45]
+            if ip and ip not in out:
+                out.append(ip)
+        return out[:32]
+
+    @field_validator(
+        "last_frame_received_at", "last_weight_received_at",
+        "last_successful_erp_sync_at", mode="before",
+    )
+    @classmethod
+    def _parse_instant(cls, v):
+        if v is None or v == "":
+            return None
+        if isinstance(v, str):
+            text = v.strip()
+            if not text:
+                return None
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return v
+
+    @field_validator(
+        "last_frame_received_at", "last_weight_received_at",
+        "last_successful_erp_sync_at", mode="after",
+    )
+    @classmethod
+    def _instant_as_utc_naive(cls, v):
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            return v          # Bridge always sends UTC; never shift
+        return v.astimezone(timezone.utc).replace(tzinfo=None)

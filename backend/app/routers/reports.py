@@ -779,18 +779,31 @@ def quotation_pdf(
     quotation_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: CurrentUser,
+    include_tax: bool = Query(True),
 ):
-    """Download a single quotation as a branded PDF."""
+    """Download a single quotation as a branded PDF.
+
+    include_tax=true (default): item-wise tax amount + tax summary.
+    include_tax=false: hide Tax column/summary; subtotal is the total.
+    """
     q = db.get(Quotation, quotation_id)
     if not q:
         raise HTTPException(status_code=404, detail="Quotation not found")
 
-    pdf = build_quotation_pdf_bytes(q)
+    with_tax = bool(include_tax)
+    pdf = build_quotation_pdf_bytes(q, include_tax=with_tax)
     safe_name = "".join(c for c in (q.quotation_no or str(q.id)) if c.isalnum() or c in "-_").strip() or str(q.id)
+    suffix = "with_tax" if with_tax else "without_tax"
     return Response(
         content=pdf,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=quotation_{safe_name}_rev{q.revision}.pdf"},
+        headers={
+            "Content-Disposition": f"attachment; filename=quotation_{safe_name}_rev{q.revision}_{suffix}.pdf",
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "X-Quotation-Tax-Mode": suffix,
+        },
     )
 
 

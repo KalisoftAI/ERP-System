@@ -17,10 +17,11 @@ from .database import Base, engine, check_db_health
 from . import models  # noqa: F401  (register models)
 from .routers import (
     auth, users, meta, customers, suppliers, products, plants, raw_materials,
-    purchases, inventory, production, orders, dispatch, plans, dashboard, kaliflow, reports,
+    purchases, inventory, production, production_records, orders, dispatch, plans,
+    dashboard, kaliflow, reports,
     requirements, salespersons, local_orders, bom, alerts,
     material_requirements, fulfilment, stock_flow, quotations, packaging_lists,
-    employees, prns, activity_log, sales_prompts, production_records,
+    employees, prns, activity_log, sales_prompts, standard_sizes,
 )
 
 _log_uploader = configure_logging()
@@ -334,6 +335,36 @@ def _ensure_locations() -> None:
             log.info("Seeded internal locations: %s", _LOCATION_PLANTS)
 
 
+def _ensure_production_record_indexes() -> None:
+    """Exactly-once stock posting guard for box-wise Production Records.
+
+    Partial unique index: one stock_movements row per production record
+    (ref_type='production_record', ref_id=record.id). Additive and idempotent;
+    no existing movement rows use this ref_type, so no data is touched.
+    Postgres-only (SQLite tests rely on the service-level adopt-on-retry guard).
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_production_record "
+            "ON stock_movements (ref_type, ref_id) WHERE ref_type = 'production_record'"))
+
+
+def _ensure_quotation_description_text() -> None:
+    """Widen quotation_lines.description to TEXT so long product descriptions
+    are supported. Safe, additive, idempotent (ALTER TYPE to the same/wider type
+    preserves all existing data). Postgres-only; SQLite does not enforce varchar
+    lengths and new DBs get the correct schema from the model.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(text(
+            "ALTER TABLE quotation_lines ALTER COLUMN description TYPE TEXT"
+        ))
+
+
 def _backfill_dispatch_line_schedules() -> None:
     """Derive product-wise schedule_qty for existing dispatch lines (idempotent).
 
@@ -544,6 +575,16 @@ def on_startup():
         log.info("Column migrations applied.")
     except Exception as exc:
         log.error("column migration failed (recoverable): %s", exc)
+    # Standard Size Master: one-time seed from the bundled workbook. A master
+    # that already has records is never touched (idempotent, no duplicates).
+    try:
+        from .database import SessionLocal
+        from .services.standard_sizes import seed_standard_sizes
+        with SessionLocal() as s:
+            result = seed_standard_sizes(s)
+        log.info("Standard size seed: %s", result)
+    except Exception as exc:
+        log.error("standard size seed failed (recoverable): %s", exc)
     # Legacy NOT NULL product columns must have defaults for lazy product creation.
     try:
         _ensure_product_legacy_defaults()
@@ -598,6 +639,18 @@ def on_startup():
                 log.info("Kaliflow asset paths reconciled.")
     except Exception as exc:
         log.error("Kaliflow asset reconcile failed (recoverable): %s", exc)
+    # Production Records: exactly-once stock posting guard (partial unique
+    # index on stock_movements for ref_type='production_record'). Additive.
+    try:
+        _ensure_production_record_indexes()
+    except Exception as exc:
+        log.error("production record index migration failed (recoverable): %s", exc)
+    # Quotation line descriptions: widen to TEXT to support long descriptions
+    # (additive, idempotent, preserves existing data).
+    try:
+        _ensure_quotation_description_text()
+    except Exception as exc:
+        log.error("quotation description migration failed (recoverable): %s", exc)
     # Reconcile purchase/production shortage requirements + alerts on boot so
     # the Alert Centre is current even for data imported or changed outside the
     # API. Dedupe-safe and non-fatal (best-effort).
@@ -609,6 +662,38 @@ def on_startup():
             log.info("Purchase shortage sync on startup: %s", r)
     except Exception as exc:
         log.error("startup shortage sync failed (recoverable): %s", exc)
+    # Galaxy BS44 TCP receiver. Opt-in: it opens ONLY when the environment flag
+    # is enabled AND the saved Machine Integration connection type is TCP_IP.
+    # A manager can also start it explicitly from the Machine Integration API.
+    try:
+        from .database import SessionLocal
+        from .services import weighing_tcp
+        with SessionLocal() as s:
+            machine_conn = s.scalar(
+                select(models.MachineConnection)
+                .order_by(models.MachineConnection.id).limit(1)
+            )
+        if settings.WEIGHING_TCP_ENABLED and machine_conn is not None \
+                and machine_conn.connection_type == "TCP_IP":
+            state = weighing_tcp.weighing_tcp_receiver.start()
+            log.info("Weighing TCP receiver started: %s:%s", state["host"], state["port"])
+        else:
+            log.info(
+                "Weighing TCP receiver not started (enabled=%s, connection_type=%s)",
+                settings.WEIGHING_TCP_ENABLED,
+                machine_conn.connection_type if machine_conn else "NONE",
+            )
+    except Exception as exc:
+        log.error("weighing TCP receiver startup failed (recoverable): %s", exc)
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    try:
+        from .services import weighing_tcp
+        weighing_tcp.weighing_tcp_receiver.stop()
+    except Exception as exc:
+        log.error("weighing TCP receiver shutdown failed (recoverable): %s", exc)
 
 
 @app.on_event("shutdown")
@@ -619,7 +704,7 @@ def on_shutdown():
 
 @app.get("/", include_in_schema=False)
 def root():
-    if _FRONTEND_DIST.exists():
+    if _FRONTEND_DIST is not None and _FRONTEND_DIST.exists():
         return _serve_frontend("")
     return RedirectResponse(url="/docs")
 
@@ -645,8 +730,9 @@ app.include_router(plants.router)
 app.include_router(raw_materials.router)
 app.include_router(purchases.router)
 app.include_router(inventory.router)
-# production_records shares /production and must be registered before the
-# existing /production/{order_id} routes so static paths match first.
+# production_records shares the /production prefix and MUST be registered first
+# so its static paths (/records, /settings/…, /machine/…) are matched before the
+# existing /production/{order_id} int-parameter routes.
 app.include_router(production_records.router)
 app.include_router(production.router)
 app.include_router(orders.router)
@@ -671,6 +757,7 @@ app.include_router(packaging_lists.router)
 app.include_router(employees.router)
 app.include_router(prns.router)
 app.include_router(activity_log.router)
+app.include_router(standard_sizes.router)
 
 
 # Serve the built React app in production mode (frontend/dist mounted next to backend).
@@ -679,6 +766,8 @@ def _resolve_frontend_dist() -> Path | None:
     SPA refresh works regardless of how the container is started."""
     candidates = [
         Path(__file__).resolve().parent.parent / "frontend" / "dist",
+        # Local dev: backend/app/main.py -> repo root/frontend/dist
+        Path(__file__).resolve().parent.parent.parent / "frontend" / "dist",
         Path.cwd() / "frontend" / "dist",
         Path("/app") / "frontend" / "dist",
         Path("/workspace") / "frontend" / "dist",

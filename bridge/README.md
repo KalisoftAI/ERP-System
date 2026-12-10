@@ -1,43 +1,53 @@
-# Bridge - Barcode and Weighing Integration
+# Kalika Weighing Machine Python Bridge & Hardware Integration
 
-This Windows bridge receives serial-derived barcode and weight data from a USR-TCP232-302 gateway, captures raw frames, parses only when a verified protocol is configured, queues valid readings in SQLite and posts them to the existing ERP API. It does not duplicate ERP validation, tare calculation, deduplication, production-record creation or stock posting.
+Standalone Windows Bridge for the Galaxy BS44 → USR-TCP232-302 → Kalika ERP workflow.
 
-## Files
+The Bridge is deliberately thin:
 
-- `main.py` - runtime loop, health transitions, status display, queue drain and bounded reconnect handling.
-- `config.py` - validated settings loaded from `bridge/.env` and repository `.env`.
-- `device_client.py` - TCP client mode for USR TCP Server, optional TCP server mode and local simulation.
-- `parser.py` - byte-stream framing plus raw/regex/simulation parsers.
-- `erp_client.py` - JWT or username/password login and ERP API calls.
-- `queue_store.py` - durable SQLite queue with attempts, retry time and dead letters.
-- `logging_setup.py` - structured JSON logs, rotating local files and optional GCS upload.
-- `check_connection.ps1` - Windows preflight for IP, MAC, TCP port and GCS config.
-- `requirements.txt` - Python dependencies.
-- `.env.example` - configuration template with placeholders, not live credentials.
-- `run_bridge.ps1` - Windows virtualenv setup and startup script.
-
-## Install and start
-
-From `bridge/`:
-
-```powershell
-.\run_bridge.ps1
+```text
+Galaxy BS44
+  → RS232
+  → USR-TCP232-302 TCP Client
+  → Office Windows PC:8234
+  → Python Bridge
+  → local SQLite queue
+  → authenticated HTTPS POST
+  → Cloud Run ERP
+  → Cloud SQL
 ```
 
-Manual equivalent:
+## Authority boundary
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-copy .env.example .env
-.\check_connection.ps1
-.\.venv\Scripts\python.exe main.py
-```
+The Bridge may:
 
-`run_bridge.ps1` creates `.env` from `.env.example` only when `.env` is absent. Keep `.env` local and uncommitted. The template deliberately leaves `DEVICE_PORT` empty; the bridge fails fast until the verified USR Local Port Number is entered.
+- receive raw TSPL/TSPL2 bytes or plain ASCII weighing reports;
+- reassemble complete XPML jobs or framed report chunks;
+- derive the product suffix core size (`S=6`, `M=8`, `L=10`, `XL=12`);
+- persist raw frames and parsed payloads locally;
+- retry HTTPS delivery;
+- report queue health and diagnostic heartbeats.
 
-## USR-TCP232-302 binding check
+The Bridge must never:
+
+- calculate tare or net weight as a business decision;
+- create ProductionRecords;
+- post inventory;
+- write to Cloud SQL;
+- import ERP models, `SessionLocal`, routers, or `weighing_service.py`.
+
+Cloud Run ERP remains the only authority for dedupe, tare lookup, net calculation,
+ProductionRecord creation, inventory posting, reporting, and audit.
+
+## Existing implementation & architecture
+
+`backend/app/services/weighing_tcp.py` is an ERP-process-local receiver intended
+for development/testing. It directly imports ERP config, database models, and
+business services, and it cannot be used as a standalone Windows Bridge.
+
+The standalone Bridge has its own TCP receiver (`bridge/kalika_weighing_bridge`) and uses
+the dedicated Bridge API endpoints instead.
+
+## USR-TCP232-302 Binding & Hardware Setup
 
 Confirmed topology:
 
@@ -46,197 +56,161 @@ Confirmed topology:
 - Default IP: `192.168.0.7`.
 - Label MAC: `D4:AD:20:DB:E8:C9`.
 - Factory login shown on label: `admin / admin`; change it if still active.
-- USR gateway mode: `TCP Server`.
-- Bridge mode: `DEVICE_MODE=tcp_client`.
-- Bridge target: `DEVICE_HOST=192.168.0.7`.
-- Bridge port: `DEVICE_PORT=<USR TCP Server Local Port Number>`.
-- `9000` is only a placeholder and is not used as a default.
-- `232` in the model name refers to the serial interface, not a TCP port.
-- `DEVICE_BIND_HOST` and `DEVICE_BIND_PORT` are unused in this topology.
+- USR gateway mode: `TCP Client` (pointing to PC IP:8234) or `TCP Server`.
+- Bridge port: `8234` (standard listening port).
 
 The PC network adapter must be on the same subnet, for example `192.168.0.x` with a compatible mask, and must not use `192.168.0.7`. Reserve `192.168.0.7` for MAC `D4:AD:20:DB:E8:C9` in DHCP or set it statically in the USR utility.
 
-Run the preflight from `bridge/`:
+## Data flow
 
-```powershell
-.\check_connection.ps1
+1. Converter connects to the Bridge on TCP `8234`.
+2. Only configured converter IPs are accepted.
+3. Each connection gets its own frame buffer.
+4. Complete frames end at `<xpml><end/></xpml>` or ASCII report boundaries.
+5. The Bridge computes a deterministic UID from raw bytes: `BRIDGE_ID-<sha256(raw)[:24]>`.
+6. The raw frame and parsed payload are committed to SQLite **before** forwarding.
+7. A worker POSTs the payload to the ERP Bridge endpoint with exponential backoff.
+8. ERP dedupes on `transaction_id`, resolves exact `(film_size, core_size_mm)` tare, creates the ProductionRecord, and posts inventory once.
+9. `PROCESSED` and `DUPLICATE` are terminal successes for the local queue. Business failures go to `FAILED_REVIEW` for operator action.
+
+## ERP API and authentication
+
+Endpoints:
+
+```http
+POST /production/machine/bridge/transactions
+POST /production/machine/bridge/heartbeat
+POST /production/machine/frames
 ```
 
-It prints adapter addresses, PING, ARP/MAC match, exact TCP port result and GCS target/credential status. It reads `.env` and does not print secrets.
+Headers:
 
-Manual equivalent after reading the port from the USR utility:
-
-```powershell
-ping 192.168.0.7
-arp -a | findstr 192.168.0.7
-Test-NetConnection -ComputerName 192.168.0.7 -Port <VERIFIED_LOCAL_PORT>
+```http
+Authorization: Bearer <bridge-service-token>
+X-Bridge-Id: office-pc-bs44
+Content-Type: application/json
 ```
 
-`TcpTestSucceeded : True` means the bridge PC can reach the listener. An open port is not automatically the serial data port; the USR Local Port Number is authoritative.
+The ERP accepts either:
 
-Serial values are intentionally blank in `.env.example`. Fill `DEVICE_BAUDRATE`, `DEVICE_BYTESIZE`, `DEVICE_PARITY`, `DEVICE_STOPBITS`, `DEVICE_TIMEOUT_SECONDS` and `DEVICE_FRAME_DELIMITERS` only after matching the indicator and USR settings. With no delimiter configured, the bridge treats each TCP read chunk as a bounded raw frame instead of guessing CR/LF.
+- `WEIGHING_BRIDGE_TOKEN` — service token string, or
+- `WEIGHING_BRIDGE_TOKEN_SHA256` — preferred SHA-256 hex digest of the token.
 
-## Required `.env` values
+Both are read from Cloud Run environment variables populated from Secret Manager by `deploy.sh`.
 
-Minimum live-mode values:
+Create the preferred digest secret before deploying:
 
-```ini
-ERP_BASE_URL=https://kalika-erp-h7zrl6txua-el.a.run.app
-ERP_TOKEN=<least-privilege JWT>
-DEVICE_MODE=tcp_client
-DEVICE_ID=USR-TCP232-302
-DEVICE_MAC=D4:AD:20:DB:E8:C9
-DEVICE_HOST=192.168.0.7
-DEVICE_PORT=<USR TCP Server Local Port Number>
-PARSER_MODE=raw
-DRY_RUN=true
-QUEUE_DB_PATH=bridge/data/queue.sqlite3
-LOG_DIR=kalisoftai-datahub/Kalika_inventory/Logs
-GCS_BUCKET=kalisoftai-datahub
-GCS_LOG_PREFIX=Kalika_inventory/Logs
-GOOGLE_APPLICATION_CREDENTIALS=<path to service account JSON>
+```bash
+printf '%s' '<bridge-service-token>' | sha256sum | cut -d' ' -f1 | tr -d '\n' \
+  | gcloud secrets create kalika-weighing-bridge-token-sha256 \
+      --replication-policy=automatic --data-file=- --project=<PROJECT_ID>
 ```
 
-Use `ERP_USERNAME` and `ERP_PASSWORD` instead of `ERP_TOKEN` only if a dedicated ERP service account is approved. Do not commit credentials. Never log tokens, passwords, headers or full environment dumps.
+## Configuration
 
-## ERP data contract
-
-The bridge posts to `POST /production/machine/transactions`. The ERP schema requires:
-
-- `size`
-- `box_number`
-- `gross_weight`
-
-Optional fields the bridge can pass when the frame provides them:
-
-- `product_id`, `product`, `item_code`
-- `grade`, `micron`, `production_date`
-- `barcode`
-- `remark`
-- `transaction_id`
-- `machine_id`
-
-Product details must come from the confirmed machine message or ERP product master. The bridge does not invent product, batch, lot, tare or net values. Weights are parsed as `Decimal` and sent as finite positive decimal strings.
-
-Example regex mapping only after a real frame is available:
-
-```ini
-PARSER_MODE=regex
-FRAME_REGEX=^(?P<status>ST)[,;](?P<bc>[^,;]+)[,;](?P<sz>[^,;]+)[,;](?P<bx>[^,;]+)[,;](?P<wt>[0-9.]+)
-FIELD_MAP={"bc":"barcode","sz":"size","bx":"box_number","wt":"gross_weight"}
-STABLE_FIELD=status
-STABLE_VALUES=ST
-REQUIRE_BARCODE=true
-```
-
-If the actual BS44 format is unknown, leave `PARSER_MODE=raw`. Raw frames are logged, no mapping is attempted and nothing is submitted to ERP.
-
-## Simulation
-
-For local development without hardware:
-
-```ini
-DEVICE_MODE=simulation
-PARSER_MODE=simulation
-DRY_RUN=true
-```
-
-Simulation frames are JSON and include sample product, size, box, barcode and weight values. Keep `DRY_RUN=true` until live posting is approved.
-
-## Device health
-
-The bridge reports one health status at a time through heartbeats and `/production/machine/status`:
-
-- `CONFIG_ERROR` - required configuration invalid or missing.
-- `DISCONNECTED` - no active TCP connection.
-- `CONNECTING` - connection attempt in progress.
-- `CONNECTED_NO_DATA` - TCP connected but no bytes received yet.
-- `RECEIVING_UNPARSED` - bytes arrive but no valid reading parsed.
-- `CONNECTED_STALE` - last reading is older than `DEVICE_STALE_AFTER_SECONDS`.
-- `UNSTABLE` - latest reading is not stable, if the protocol exposes that flag.
-- `STABLE` - fresh valid stable reading available.
-- `DEVICE_ERROR` - socket or protocol error/overload.
-
-`last_byte_at` and `last_valid_reading_at` are tracked separately. A live TCP socket with no valid scale data is not reported as a healthy weighing device. The UI page `/machine-bridge` shows device health, gateway IP/port, MAC, parser mode, dry-run flag, latest reading, reading age, raw frames, parse errors, diagnostics and the transaction inbox. It polls every 2 seconds and does not modify production records.
-
-## Polling diagnostics and error breakdown
-
-The bridge emits `device.poll.summary` every `DIAGNOSTICS_POLL_INTERVAL_SECONDS` (default `2`) with device health, byte count, frame counts, reading counts, queue counts, error counts, last timestamps and the current error message. Every classified failure also emits `device.poll.error` with a category: `device`, `frame`, `parse`, `stale`, `erp`, `erp_frame`, `erp_heartbeat` or `erp_status`.
-
-The same breakdown is attached to heartbeats and returned by `GET /production/machine/status`:
-
-- `diagnostics` - last bridge-generated poll snapshot.
-- `error_breakdown.bridge` - categorized bridge error counts.
-- `error_breakdown.frames` - grouped raw-frame error messages from ERP storage.
-- `error_breakdown.transactions` - grouped failed transaction error messages from ERP storage.
-- `recent_errors` - latest frame and transaction errors for quick triage.
-
-The `/machine-bridge` UI shows these counters, grouped messages and recent errors so unresolved issues can be identified without reading raw JSON logs. Lower `DIAGNOSTICS_POLL_INTERVAL_SECONDS` for faster troubleshooting; raise it to reduce log volume.
-
-## API telemetry and UI
-
-Raw frames and bridge heartbeats are posted to ERP before any parsed transaction is submitted:
-
-- `POST /production/machine/frames`
-- `GET /production/machine/frames`
-- `POST /production/machine/heartbeat`
-- `GET /production/machine/status`
-
-Telemetry is non-blocking: API failures are logged locally/GCS and never stop machine reading. `ERP_TELEMETRY_ENABLED=false` disables telemetry. `ERP_FRAME_REPORT_MODE` controls what is sent: `all`, `parsed`, `errors` or `none`. In `PARSER_MODE=raw`, frames are stored with parser status `RAW` and no transaction is submitted.
-
-## Queue and retry
-
-Each valid reading is stored once in `bridge/data/queue.sqlite3`. The transaction key is the parsed `transaction_id`, or a SHA-256 prefix of the raw frame when no ID is present. Retries reuse that same key so ERP deduplication remains authoritative.
-
-`MAX_ATTEMPTS` and `RETRY_BASE_DELAY_SECONDS` control queue retry backoff. TCP reconnect uses `DEVICE_RECONNECT_MIN_SECONDS`, `DEVICE_RECONNECT_MAX_SECONDS` and bounded jitter. Failed queue attempts that exceed the limit are kept as `DEAD` rows for review.
-
-## Logs
-
-Structured JSON logs are written to `LOG_DIR/LOG_FILE_NAME` with rotation. Every event carries UTC timestamp, level, component, event, device ID, host, port, connection ID, sequence and correlation ID. Required diagnostic events include:
-
-- `device.config.loaded`, `device.config.invalid`
-- `device.connect.started`, `device.connect.succeeded`, `device.connect.failed`
-- `device.connection.closed`, `device.reconnect.scheduled`
-- `device.bytes.received`, `device.frame.completed`, `device.frame.invalid`
-- `device.parse.succeeded`, `device.parse.failed`
-- `device.reading.stale`, `device.reading.captured`, `device.reading.rejected`
-- `device.worker.started`, `device.worker.stopped`, `device.health.changed`
-- `device.poll.summary`, `device.poll.error`
-- `erp.request`, `erp.response`, `erp.status`, `erp.status.error`
-- `queue.enqueued`, `queue.sent`, `queue.retry`, `queue.dead`
-- `gcs.upload.success`, `gcs.upload.error`
-
-Raw text/hex previews are off by default. Enable them only with `WEIGHING_RAW_LOG_ENABLED=true` and cap each preview with `WEIGHING_RAW_LOG_MAX_BYTES` (default `64`). Logging failures are suppressed so they cannot stop machine reading.
-
-GCS upload runs on a background daemon thread. Enable it with:
-
-```ini
-GCS_UPLOAD_ENABLED=true
-GOOGLE_APPLICATION_CREDENTIALS=C:\path\to\service-account.json
-WEIGHING_ENVIRONMENT=local
-DEVICE_ID=USR-TCP232-302
-```
-
-Dated objects are written under:
+Copy `config.example.toml` to:
 
 ```text
-gs://kalisoftai-datahub/Kalika_inventory/Logs/weighing/<environment>/<device-id>/YYYY/MM/DD/<filename>.jsonl
+C:\ProgramData\Kalika\WeighingBridge\config.toml
 ```
 
-The service account needs `roles/storage.objectAdmin` on bucket `kalisoftai-datahub`. Do not add a new bucket or credentials without checking the project's existing GCS configuration.
+Security notes:
 
-## Remaining hardware configuration
+- `environment = "production"` is the default in `config.example.toml` and requires HTTPS, TLS verification, `token_provider = "env"` or `"dpapi"`, no inline `erp.token`, and `dry_run = false`.
+- Use `token_provider = "env"` for the Windows Service (`KALIKA_BRIDGE_TOKEN`).
+- `token_provider = "dpapi"` decrypts a base64 DPAPI blob from `token_file`.
+- `token_provider = "text"` is for laptop testing only.
 
-Before live operation, confirm:
+## Windows Service installation
 
-- Actual USR TCP Server Local Port Number.
-- USR model and firmware.
-- PC IP address and subnet on the same network as `192.168.0.7`.
-- IP reservation or static binding for MAC `D4:AD:20:DB:E8:C9` to `192.168.0.7`.
-- BS44 baud rate, data bits, parity, stop bits, flow control and delimiter.
-- Actual BS44 message format, including stable/unstable marker, barcode, weight, size and box fields.
-- Whether barcode is mandatory for every accepted reading.
-- ERP service identity and least-privilege token or credentials.
-- GCS upload service account with `roles/storage.objectAdmin` on the log bucket.
+Requirements on the office Windows PC:
 
-No tests, migrations or live ERP transactions were run as part of this implementation.
+- Python 3.11+ and `pywin32` in the virtual environment (`pip install -r bridge/requirements.txt`);
+- static LAN IP, e.g. `192.168.0.201`;
+- outbound HTTPS to the Cloud Run ERP endpoint;
+- PowerShell run **as Administrator** to create a machine environment variable and service.
+
+Install:
+
+```powershell
+cd C:\Path\To\ERP-System\bridge
+$token = Read-Host "Bridge service token" -AsSecureString
+.\install-windows-service.ps1 -ConfigPath C:\ProgramData\Kalika\WeighingBridge\config.toml -BridgeToken $token
+```
+
+Update:
+
+```powershell
+.\update-windows-service.ps1
+```
+
+Manual service commands:
+
+```bat
+python -m kalika_weighing_bridge --config C:\ProgramData\Kalika\WeighingBridge\config.toml install
+python -m kalika_weighing_bridge --config C:\ProgramData\Kalika\WeighingBridge\config.toml update
+python -m kalika_weighing_bridge start
+python -m kalika_weighing_bridge stop
+python -m kalika_weighing_bridge restart
+```
+
+## Network requirements
+
+Converter:
+
+```text
+Baud: 9600
+Data bits: 8
+Parity: None
+Stop bits: 1
+Flow control: None
+RFC2217: Off
+Mode: TCP Client
+Destination: office PC static IP
+Port: 8234
+PackLen: 400
+```
+
+Windows firewall:
+
+```text
+Inbound TCP 8234: allow only 192.168.0.7/32 (converter IP)
+Outbound TCP 443: Cloud Run ERP
+DNS and NTP: approved internal sources
+```
+
+## Queue behavior
+
+| Status | Meaning |
+|---|---|
+| `PENDING` | Waiting for first attempt or retry |
+| `IN_FLIGHT` | Claimed by the forwarder; reset on restart |
+| `ACKED` | ERP returned `201 PROCESSED` |
+| `ACKED_DUPLICATE` | ERP returned `200 DUPLICATE`; no new record/stock |
+| `ACKED_DRY_RUN` | Local test only; never sent |
+| `FAILED_REVIEW` | Business/validation/auth failure requiring review |
+| `PARSE_FAILED_REVIEW` | Raw frame saved but parse failed |
+
+## Business rules
+
+- `STRETCH FILM - S` → core `6 mm`
+- `STRETCH FILM - M` → core `8 mm`
+- `STRETCH FILM - L` → core `10 mm`
+- `STRETCH FILM - XL` → core `12 mm`
+- Film Size and Core Size are separate fields.
+- Tare lookup is exact `(film_size, core_size_mm)`.
+- Missing tare stays `PENDING`; no zero or borrowed tare.
+- Barcode payload is audit-only and never the transaction ID.
+- Inventory is posted only by ERP business logic.
+
+## Heartbeat & Telemetry
+
+The Bridge sends a health heartbeat to the ERP every 30 seconds (`POST /production/machine/bridge/heartbeat`).
+Heartbeat requests NEVER create transactions, records or stock movements.
+
+Payload fields (all UTC):
+- `bridge_version`, `service_running`, `tcp_listener_running`
+- `tcp_host`, `tcp_port`, `connected_client_ips`
+- `last_frame_received_at`, `last_weight_received_at`
+- `last_successful_erp_sync_at`
+- `queue`: `{pending, in_flight, failed, review, total}`

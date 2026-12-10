@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Plus, Pencil, X, Trash2, Copy, Share2, Printer, Search, Image, Package } from 'lucide-react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, Pencil, X, Trash2, Copy, Share2, Printer, Search, Image, Package, ScanLine, Camera } from 'lucide-react'
 import html2canvas from 'html2canvas'
 import api from '../lib/api'
+import {
+  sortPackagingLines, calcNet, round6, parseScannedWeight, addScannedWeight,
+} from '../lib/packaging'
 import { PageHeader, Card, Modal, Loading, Empty, SearchSelect } from '../components/ui'
 import Table from '../components/Table'
+// Camera decoding is a heavy dependency: load it only when the scanner opens.
+const BarcodeScanner = lazy(() => import('../components/BarcodeScanner'))
 const today = () => new Date().toISOString().slice(0, 10)
 // Weights are stored as entered; only the on-screen rendering is padded to 3 decimals.
 const fmtWt = (v) => {
@@ -11,10 +16,6 @@ const fmtWt = (v) => {
   if (v === '' || v == null || Number.isNaN(n)) return '—'
   return n.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 3 })
 }
-
-// Net WT = Gross WT - Less, kept at full float precision (no early rounding).
-const round6 = (n) => Number(Number(n || 0).toFixed(6))
-const calcNet = (gross, less) => round6((Number(gross) || 0) - (Number(less) || 0))
 
 const emptyLine = () => ({ sr_no: 1, gross_wt: '', less: '', net_wt: 0, lessTouched: false })
 
@@ -79,6 +80,17 @@ const errText = (err) => {
   return 'Request failed. Please try again.'
 }
 
+// Compact section wrapper used to organise the create/edit form on mobile.
+const Section = ({ title, hint, children, className = '' }) => (
+  <section className={`rounded-xl border border-slate-200 p-3 sm:p-4 ${className}`}>
+    <div className="mb-3">
+      <h4 className="text-sm font-semibold text-slate-800">{title}</h4>
+      {hint && <p className="mt-0.5 text-xs leading-relaxed text-slate-500">{hint}</p>}
+    </div>
+    {children}
+  </section>
+)
+
 export default function PackagingList() {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
@@ -104,6 +116,11 @@ export default function PackagingList() {
   const [showDelete, setShowDelete] = useState(null)
   const [success, setSuccess] = useState('')
 
+  // Direct barcode -> Gross WT scanning (see lib/packaging.js + components/BarcodeScanner.jsx)
+  const [scannerOpen, setScannerOpen] = useState(false)
+  const [scanFeedback, setScanFeedback] = useState(null) // { type, text }
+  const [scanCount, setScanCount] = useState(0)
+
   // Draft restore/persistence (see DRAFT_KEY above)
   const [draftSavedAt, setDraftSavedAt] = useState(null)
 
@@ -115,6 +132,42 @@ export default function PackagingList() {
   const pendingFocusRef = useRef(null)
 
   const flash = (text) => { setSuccess(text); setTimeout(() => setSuccess(''), 6000) }
+
+  // Close/reset the scanner with the create/edit form.
+  useEffect(() => {
+    if (showForm) return
+    setScannerOpen(false)
+    setScanFeedback(null)
+    setScanCount(0)
+  }, [showForm])
+
+  /**
+   * Handle one decoded barcode. The decoded text IS the Gross WT (e.g.
+   * "31.700"); no ProductionRecord lookup and no weighing/production DB
+   * query is made. Default Less is applied once and Net WT uses the existing
+   * Gross - Less formula. Returns { ok, message } for immediate feedback.
+   */
+  const handleScanText = (raw) => {
+    const parsed = parseScannedWeight(raw)
+    if (!parsed.ok) {
+      setScanFeedback({ type: 'error', text: parsed.error })
+      return { ok: false, message: parsed.error }
+    }
+    const gross = parsed.value
+    const def = form.less_default === '' || form.less_default == null ? '' : String(form.less_default)
+    const net = calcNet(gross, def)
+    if (net < 0) {
+      const msg = `Gross ${parsed.text} is smaller than Default Less ${fmtWt(def)} — Net WT would be negative.`
+      setScanFeedback({ type: 'error', text: msg })
+      return { ok: false, message: msg }
+    }
+    setForm((f) => ({ ...f, lines: addScannedWeight(f.lines, gross, f.less_default) }))
+    setScanCount((n) => n + 1)
+    const msg = `Added box: Gross ${parsed.text} kg · Less ${fmtWt(def)} · Net ${fmtWt(net)} kg`
+    setScanFeedback({ type: 'success', text: msg })
+    flash(msg)
+    return { ok: true, message: msg }
+  }
 
   const customerOptions = useMemo(
     () => customers.map((c) => ({ id: c.id, label: c.name })).sort((a, b) => a.label.localeCompare(b.label)),
@@ -544,7 +597,7 @@ const setDefaultLess = (value) => {
   // ---- document HTML builder ----
   const buildHtml = (d) => {
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
-    const lineRows = (d.lines || []).map((l) =>
+    const lineRows = sortPackagingLines(d.lines).map((l) =>
       `<tr>
         <td class="c">${l.sr_no}</td>
         <td class="r">${fmtWt(l.gross_wt)}</td>
@@ -666,7 +719,9 @@ const setDefaultLess = (value) => {
         title="Packaging List"
         subtitle="Box-wise packing weights for dispatches"
         actions={(
-          <button onClick={openCreate} className="btn btn-primary"><Plus size={17} /> New Packing List</button>
+          <button onClick={openCreate} className="btn btn-primary min-h-[48px] w-full justify-center text-sm sm:w-auto sm:text-base">
+            <Plus size={18} /> New Packing List
+          </button>
         )}
       />
 
@@ -693,7 +748,7 @@ const setDefaultLess = (value) => {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by customer, item or list no…"
-              className="input pl-9 pr-9 w-full"
+              className="input min-h-[46px] w-full pl-9 pr-9 text-base sm:text-sm"
             />
             {search && (
               <button
@@ -714,12 +769,50 @@ const setDefaultLess = (value) => {
         </div>
 
         {loading ? <Loading /> : (
-          <Table
-            columns={columns}
-            data={rows}
-            onRowClick={(r) => openDetail(r)}
-            empty={<Empty text={search ? 'No packing lists match your search' : 'No packing lists yet'} icon={Package} />}
-          />
+          <>
+            {/* Mobile: full-width cards, no horizontal scrolling at all. */}
+            <div className="space-y-2.5 sm:hidden">
+              {rows.length === 0 ? (
+                <Empty text={search ? 'No packing lists match your search' : 'No packing lists yet'} icon={Package} />
+              ) : rows.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => openDetail(r)}
+                  className="w-full rounded-xl border border-slate-200 bg-white p-3.5 text-left shadow-sm transition active:bg-slate-50"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-semibold text-slate-800">{r.list_no}</div>
+                      <div className="mt-0.5 text-xs text-slate-500">{r.list_date}</div>
+                    </div>
+                    <span className="shrink-0 rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">Open</span>
+                  </div>
+                  <div className="mt-2.5 truncate text-sm font-medium text-slate-700">{r.customer_name || '—'}</div>
+                  <div className="truncate text-xs text-slate-500">{r.item_description || '—'}</div>
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2.5">
+                    <div>
+                      <span className="block text-[11px] uppercase tracking-wide text-slate-400">Gross WT</span>
+                      <span className="text-sm font-semibold text-slate-700">{fmtWt(r.total_gross_wt)}</span>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] uppercase tracking-wide text-slate-400">Net WT</span>
+                      <span className="text-sm font-bold text-slate-900">{fmtWt(r.total_net_wt)}</span>
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+            {/* Desktop: existing table layout. */}
+            <div className="hidden sm:block">
+              <Table
+                columns={columns}
+                data={rows}
+                onRowClick={(r) => openDetail(r)}
+                empty={<Empty text={search ? 'No packing lists match your search' : 'No packing lists yet'} icon={Package} />}
+              />
+            </div>
+          </>
         )}
       </Card>
 
@@ -731,151 +824,209 @@ const setDefaultLess = (value) => {
         subtitle="Record box-wise gross, less and net weights"
         wide
         footer={(
-          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+          <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <span className="text-xs text-slate-400">
               {draftSavedAt ? `Draft auto-saved ${new Date(draftSavedAt).toLocaleTimeString()}` : 'Changes are saved as a draft automatically'}
             </span>
-            <div className="flex items-center gap-2 ml-auto">
-              <button onClick={() => setShowForm(false)} className="btn btn-secondary">Cancel</button>
-              <button onClick={() => doSave(false)} disabled={saving} className="btn btn-primary">{saving ? 'Saving…' : (editing ? 'Update' : 'Save')}</button>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setShowForm(false)} className="btn btn-secondary min-h-[48px] flex-1 justify-center sm:flex-none">Cancel</button>
+              <button onClick={() => doSave(false)} disabled={saving} className="btn btn-primary min-h-[48px] flex-1 justify-center sm:flex-none">{saving ? 'Saving…' : (editing ? 'Update' : 'Save')}</button>
             </div>
           </div>
         )}
       >
-        {errors.api && <div className="mb-3 p-2 rounded bg-red-50 text-red-600 text-sm">{errors.api}</div>}
+        {errors.api && (
+          <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm font-medium text-red-700">
+            {errors.api}
+          </div>
+        )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
-          <div>
-            <label className="label">Date <span className="text-red-500">*</span></label>
-            <input type="date" value={form.list_date} onChange={(e) => setForm({ ...form, list_date: e.target.value })} className="input w-full" />
-          </div>
-          <div>
-            <label className="label">Default Less</label>
-            <input
-              type="number"
-              step="0.001"
-              min="0"
-              value={form.less_default}
-              onChange={(e) => setDefaultLess(e.target.value)}
-              placeholder="e.g. 3.200"
-              className="input w-full"
-            />
-          </div>
-          <div>
-            <label className="label">Customer <span className="text-red-500">*</span></label>
-            <SearchSelect
-              options={customerOptions}
-              value={form.customer_id}
-              initialLabel={form.customer_name}
-              onChange={setCustomer}
-              placeholder="Search or type customer…"
-              className={`input w-full ${errors.customer ? 'border-red-300' : ''}`}
-            />
-            {errors.customer && <p className="text-red-500 text-xs mt-1">{errors.customer}</p>}
-          </div>
-          <div>
-            <label className="label">Item / Product</label>
-            <SearchSelect
-              options={productOptions}
-              value={form.product_id}
-              initialLabel={form.item_description}
-              onChange={setProduct}
-              placeholder="Search product or type description…"
-              className={`input w-full ${errors.item_description ? 'border-red-300' : ''}`}
-              allowCustom
-            />
-            {errors.item_description && <p className="text-red-500 text-xs mt-1">{errors.item_description}</p>}
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
-          <div>
-            <h4 className="font-semibold text-slate-800 text-sm">Box Weights</h4>
-            <p className="text-xs text-slate-500">Less follows Default Less automatically — Net WT = Gross WT − Less.</p>
-          </div>
-          <div className="flex items-end gap-2 flex-wrap">
-            <div>
-              <label htmlFor="box-count" className="label">Number of Boxes</label>
-              <input
-                id="box-count"
-                type="number"
-                step="1"
-                min="1"
-                inputMode="numeric"
-                value={boxCount}
-                onChange={(e) => { setBoxCount(e.target.value); setBoxCountError('') }}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addBoxes() } }}
-                placeholder="e.g. 10"
-                className={`input w-28 py-1.5 text-right ${boxCountError ? 'border-red-300' : ''}`}
-              />
+        <div className="space-y-3 sm:space-y-4">
+          {/* ---- 1. Header fields (unchanged) ---- */}
+          <Section title="List details" hint="Date, customer, item and the Default Less applied to every box.">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
+              <div className="min-w-0">
+                <label className="label">Date <span className="text-red-500">*</span></label>
+                <input type="date" value={form.list_date}
+                  onChange={(e) => setForm({ ...form, list_date: e.target.value })}
+                  className="input min-h-[48px] w-full text-base sm:text-sm" />
+              </div>
+              <div className="min-w-0">
+                <label className="label">Default Less</label>
+                <input type="number" step="0.001" min="0" value={form.less_default}
+                  onChange={(e) => setDefaultLess(e.target.value)} placeholder="e.g. 3.200"
+                  className="input min-h-[48px] w-full text-base sm:text-sm" />
+              </div>
+              <div className="min-w-0">
+                <label className="label">Customer <span className="text-red-500">*</span></label>
+                <SearchSelect options={customerOptions} value={form.customer_id}
+                  initialLabel={form.customer_name} onChange={setCustomer}
+                  placeholder="Search or type customer…"
+                  className={`input min-h-[48px] w-full text-base sm:text-sm ${errors.customer ? 'border-red-300' : ''}`} />
+                {errors.customer && <p className="mt-1 text-xs text-red-500">{errors.customer}</p>}
+              </div>
+              <div className="min-w-0">
+                <label className="label">Item / Product</label>
+                <SearchSelect options={productOptions} value={form.product_id}
+                  initialLabel={form.item_description} onChange={setProduct}
+                  placeholder="Search product or type description…"
+                  className={`input min-h-[48px] w-full text-base sm:text-sm ${errors.item_description ? 'border-red-300' : ''}`}
+                  allowCustom />
+                {errors.item_description && <p className="mt-1 text-xs text-red-500">{errors.item_description}</p>}
+              </div>
             </div>
-            <button onClick={addBoxes} disabled={!boxCount} className="btn btn-sm btn-primary"><Plus size={14} /> Add Boxes</button>
-            <button onClick={() => { pendingFocusRef.current = (form.lines || []).length; addLine() }} className="btn btn-sm btn-secondary"><Plus size={14} /> Add Box</button>
-          </div>
-        </div>
-        {boxCountError && <p className="text-red-500 text-xs mb-2">{boxCountError}</p>}
-        {errors.lines && <p className="text-red-500 text-xs mb-2">{errors.lines}</p>}
+          </Section>
 
-        <div className="overflow-x-auto border rounded-lg">
-          <table className="w-full text-sm">
-            <thead className="bg-gray-50">
-              <tr>
-                <th className="text-left px-3 py-2 font-medium text-slate-600 w-14">Sr.</th>
-                <th className="text-right px-3 py-2 font-medium text-slate-600">Gross WT</th>
-                <th className="text-right px-3 py-2 font-medium text-slate-600">Less</th>
-                <th className="text-right px-3 py-2 font-medium text-slate-600">Net WT</th>
-                <th className="px-3 py-2 w-10"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {(form.lines || []).map((l, i) => (
-                <tr key={i} className="border-t">
-                  <td className="px-3 py-2 text-center text-slate-500">{i + 1}</td>
-                  <td className="px-3 py-2">
-                    <input
-                      ref={(el) => { grossRefs.current[i] = el }}
-                      type="number"
-                      step="0.001"
-                      min="0"
-                      value={l.gross_wt}
-                      onChange={(e) => updateLine(i, 'gross_wt', e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
-                      placeholder="Gross"
-                      className={`input w-full text-right font-medium ${errors[`line_${i}_gross`] ? 'border-red-300' : ''}`}
-                    />
-                  </td>
-                  <td className="px-3 py-2">
-                    <input
-                      ref={(el) => { lessRefs.current[i] = el }}
-                      type="number"
-                      step="0.001"
-                      min="0"
-                      value={l.less}
-                      onChange={(e) => updateLine(i, 'less', e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
-                      title={l.lessTouched ? 'Custom less — will not change with Default Less' : 'Follows Default Less'}
-                      className={`input w-full text-right ${l.lessTouched ? 'text-amber-700 bg-amber-50/40' : 'text-slate-600'} ${errors[`line_${i}_less`] ? 'border-red-300' : ''}`}
-                    />
-                  </td>
-                  <td className="px-3 py-2 text-right font-semibold">{fmtWt(l.net_wt)}</td>
-                  <td className="px-3 py-2 text-right">
-                    <button type="button" onClick={() => removeLine(i)} title="Remove box" className="text-slate-400 hover:text-red-500">
-                      <X size={16} />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-            <tfoot className="bg-gray-50 font-semibold">
-              <tr className="border-t-2">
-                <td className="px-3 py-2 text-left">TOTAL</td>
-                <td className="px-3 py-2 text-right">{fmtWt(totals.gross)}</td>
-                <td className="px-3 py-2 text-right">{fmtWt(totals.less)}</td>
-                <td className="px-3 py-2 text-right">{fmtWt(totals.net)}</td>
-                <td></td>
-              </tr>
-            </tfoot>
-          </table>
+          {/* ---- 2. Barcode scanner ---- */}
+          <Section title="Scan sticker barcodes"
+            hint="The printed sticker barcode decodes directly to the Gross WT (e.g. 31.700). One sticker = one box, no lookup."
+            className="bg-blue-50/60">
+            <button type="button" onClick={() => setScannerOpen((v) => !v)}
+              className={`btn min-h-[52px] w-full justify-center px-5 text-base ${scannerOpen ? 'btn-secondary' : 'btn-primary'}`}>
+              {scannerOpen ? <><X size={19} /> Close Scanner</> : <><Camera size={19} /> Scan Barcode</>}
+            </button>
+
+            {scanCount > 0 && (
+              <p className="mt-2.5 text-xs font-semibold text-blue-800">
+                {scanCount} sticker{scanCount === 1 ? '' : 's'} scanned in this session
+              </p>
+            )}
+
+            {scanFeedback && (
+              <div className={`mt-2.5 flex items-start gap-2 rounded-lg px-3 py-2.5 text-sm font-semibold ${
+                scanFeedback.type === 'error'
+                  ? 'border border-red-200 bg-red-50 text-red-700'
+                  : 'border border-green-200 bg-green-50 text-green-700'
+              }`}>
+                {scanFeedback.type === 'error' ? <X size={16} className="mt-0.5 shrink-0" /> : <ScanLine size={16} className="mt-0.5 shrink-0" />}
+                <span className="min-w-0 break-words">{scanFeedback.text}</span>
+              </div>
+            )}
+
+            {scannerOpen && (
+              <div className="mt-3">
+                <Suspense fallback={<div className="rounded-lg bg-white p-4 text-center text-sm text-slate-500">Loading camera scanner…</div>}>
+                  <BarcodeScanner onScan={handleScanText} onClose={() => setScannerOpen(false)} />
+                </Suspense>
+              </div>
+            )}
+          </Section>
+
+          {/* ---- 3. Box weights + totals ---- */}
+          <Section title="Box weights" hint="Less follows Default Less automatically — Net WT = Gross WT − Less.">
+            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+              <div className="flex items-end gap-2">
+                <div className="min-w-0 flex-1 sm:flex-none">
+                  <label htmlFor="box-count" className="label">Number of boxes</label>
+                  <input id="box-count" type="number" step="1" min="1" inputMode="numeric"
+                    value={boxCount}
+                    onChange={(e) => { setBoxCount(e.target.value); setBoxCountError('') }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addBoxes() } }}
+                    placeholder="e.g. 10"
+                    className={`input min-h-[46px] w-full text-right text-base sm:w-28 sm:text-sm ${boxCountError ? 'border-red-300' : ''}`} />
+                </div>
+                <button onClick={addBoxes} disabled={!boxCount}
+                  className="btn btn-primary min-h-[46px] shrink-0 justify-center px-4">
+                  <Plus size={16} /> Add Boxes
+                </button>
+                <button onClick={() => { pendingFocusRef.current = (form.lines || []).length; addLine() }}
+                  className="btn btn-secondary min-h-[46px] shrink-0 justify-center px-4">
+                  <Plus size={16} /> Add Box
+                </button>
+              </div>
+            </div>
+            {boxCountError && <p className="mb-2 text-xs text-red-500">{boxCountError}</p>}
+            {errors.lines && <p className="mb-2 text-xs text-red-500">{errors.lines}</p>}
+
+            {/* Totals strip: one compact summary on mobile and desktop. */}
+            <div className="mb-3 grid grid-cols-3 gap-2">
+              <div className="rounded-xl bg-slate-50 px-2 py-2.5 text-center">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 sm:text-xs">Gross</div>
+                <div className="truncate text-sm font-bold text-slate-800 sm:text-base">{fmtWt(totals.gross)}</div>
+              </div>
+              <div className="rounded-xl bg-slate-50 px-2 py-2.5 text-center">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 sm:text-xs">Less</div>
+                <div className="truncate text-sm font-bold text-slate-800 sm:text-base">{fmtWt(totals.less)}</div>
+              </div>
+              <div className="rounded-xl bg-slate-900 px-2 py-2.5 text-center">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-300 sm:text-xs">Net WT</div>
+                <div className="truncate text-sm font-bold text-white sm:text-base">{fmtWt(totals.net)}</div>
+              </div>
+            </div>
+
+            {/* Compact: one horizontal row per box at every width (.pl-compact in index.css). */}
+            <div className="-mx-3 rounded-lg border border-slate-200 sm:mx-0 sm:rounded-xl">
+              <table className="pl-compact w-full text-sm">
+                <colgroup>
+                  <col className="pl-c-sr" />
+                  <col className="pl-c-gross" />
+                  <col className="pl-c-less" />
+                  <col className="pl-c-net" />
+                  <col className="pl-c-act" />
+                </colgroup>
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="text-center font-medium text-slate-500" title="Sr. No.">Sr</th>
+                    <th className="text-right font-medium text-slate-500">Gross WT</th>
+                    <th className="text-right font-medium text-slate-500">Less</th>
+                    <th className="text-right font-medium text-slate-500">Net WT</th>
+                    <th className="text-center font-medium text-slate-500" title="Edit / Delete">Act</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(form.lines || []).map((l, i) => (
+                    <tr key={i}>
+                      <td className="text-center text-slate-500">
+                        {i + 1}
+                        {l.source === 'scan' && <span className="pl-scan-dot" title="Added by barcode scan" />}
+                      </td>
+                      <td>
+                        <input
+                          ref={(el) => { grossRefs.current[i] = el }}
+                          type="number" step="0.001" min="0"
+                          value={l.gross_wt}
+                          onChange={(e) => updateLine(i, 'gross_wt', e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
+                          placeholder="Gross"
+                          title={`Gross WT — box ${i + 1}`}
+                          className={`pl-input w-full ${errors[`line_${i}_gross`] ? 'pl-input-error' : ''}`}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          ref={(el) => { lessRefs.current[i] = el }}
+                          type="number" step="0.001" min="0"
+                          value={l.less}
+                          onChange={(e) => updateLine(i, 'less', e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLineEnter(i) } }}
+                          title={l.lessTouched ? 'Custom less — will not change with Default Less' : 'Follows Default Less'}
+                          className={`pl-input w-full ${l.lessTouched ? 'pl-input-custom' : ''} ${errors[`line_${i}_less`] ? 'pl-input-error' : ''}`}
+                        />
+                      </td>
+                      <td className="pl-net" title={fmtWt(l.net_wt)}>{fmtWt(l.net_wt)}</td>
+                      <td>
+                        <div className="pl-actions">
+                          <button type="button" onClick={() => focusGross(i)} title="Edit box"
+                            aria-label={`Edit box ${i + 1}`}
+                            className="pl-act-btn hover:bg-slate-100 hover:text-blue-600">
+                            <Pencil size={14} />
+                          </button>
+                          <button type="button" onClick={() => removeLine(i)} title="Remove box"
+                            aria-label={`Remove box ${i + 1}`}
+                            className="pl-act-btn hover:bg-red-50 hover:text-red-500">
+                            <X size={15} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-slate-500">
+              Scanned boxes land here as Gross WT. Every row can still be edited or removed by hand — manual weight entry remains the fallback.
+            </p>
+          </Section>
         </div>
       </Modal>
 
@@ -908,106 +1059,100 @@ const setDefaultLess = (value) => {
         subtitle={detailLoading ? 'Loading…' : `${detail?.customer_name || '—'} · ${detail?.item_description || '—'}`}
         wide
         footer={detail?.loading ? null : (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:justify-end">
-            <button onClick={shareList} className="btn btn-secondary justify-center flex-1 sm:flex-none"><Share2 size={16} /> Share</button>
-            <button onClick={downloadJpg} className="btn btn-secondary justify-center flex-1 sm:flex-none"><Image size={16} /> JPG</button>
-            <button onClick={downloadPdf} className="btn btn-primary justify-center flex-1 sm:flex-none"><Printer size={16} /> PDF</button>
+          <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
+            <button onClick={shareList} className="btn btn-secondary min-h-[48px] flex-1 justify-center text-sm sm:flex-none sm:text-base"><Share2 size={17} /> Share</button>
+            <button onClick={downloadJpg} className="btn btn-secondary min-h-[48px] flex-1 justify-center text-sm sm:flex-none sm:text-base"><Image size={17} /> JPG</button>
+            <button onClick={downloadPdf} className="btn btn-primary min-h-[48px] flex-1 justify-center text-sm sm:flex-none sm:text-base"><Printer size={17} /> PDF</button>
           </div>
         )}
       >
         {detailLoading ? <Loading /> : detail ? (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="px-2.5 py-1 rounded-full bg-gray-100 text-slate-600">Date <span className="font-semibold text-slate-800">{detail.list_date}</span></span>
-                <span className="px-2.5 py-1 rounded-full bg-gray-100 text-slate-600">Default Less <span className="font-semibold text-slate-800">{fmtWt(detail.less_default)}</span></span>
-                <span className="px-2.5 py-1 rounded-full bg-gray-100 text-slate-600">Boxes <span className="font-semibold text-slate-800">{(detail.lines || []).length}</span></span>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="grid grid-cols-2 gap-2 text-xs sm:flex sm:flex-wrap sm:items-center">
+                <span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">Date <span className="font-semibold text-slate-800">{detail.list_date}</span></span>
+                <span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">Default Less <span className="font-semibold text-slate-800">{fmtWt(detail.less_default)}</span></span>
+                <span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">Boxes <span className="font-semibold text-slate-800">{(detail.lines || []).length}</span></span>
               </div>
-              <div className="flex items-center gap-1.5">
-                <button onClick={() => openEdit(detail)} className="btn btn-sm btn-secondary" title="Edit all weights"><Pencil size={14} /> Edit</button>
-                <button onClick={() => duplicateRow(detail)} className="btn btn-sm btn-secondary" title="Duplicate this list"><Copy size={14} /> Duplicate</button>
-                <button onClick={() => setShowDelete(detail)} className="btn btn-sm btn-secondary text-red-600" title="Delete this list"><Trash2 size={14} /></button>
+              <div className="grid grid-cols-3 gap-2 sm:flex sm:items-center">
+                <button onClick={() => openEdit(detail)} className="btn btn-secondary min-h-[44px] justify-center px-3" title="Edit all weights"><Pencil size={15} /> Edit</button>
+                <button onClick={() => duplicateRow(detail)} className="btn btn-secondary min-h-[44px] justify-center px-3" title="Duplicate this list"><Copy size={15} /> Duplicate</button>
+                <button onClick={() => setShowDelete(detail)} className="btn btn-secondary min-h-[44px] justify-center px-3 text-red-600" title="Delete this list"><Trash2 size={15} /></button>
               </div>
             </div>
 
-            <div className="overflow-x-auto border rounded-lg">
-              <table className="w-full text-sm">
-                <thead className="bg-gray-50">
+            <div className="rounded-xl border border-slate-200">
+              <table className="pl-compact w-full text-sm">
+                <colgroup>
+                  <col className="pl-c-sr" />
+                  <col className="pl-c-gross" />
+                  <col className="pl-c-less" />
+                  <col className="pl-c-net" />
+                  <col className="pl-c-act" />
+                </colgroup>
+                <thead className="bg-slate-50">
                   <tr>
-                    <th className="text-left px-3 py-2 font-medium text-slate-600 w-14">Sr.</th>
-                    <th className="text-right px-3 py-2 font-medium text-slate-600">Gross WT</th>
-                    <th className="text-right px-3 py-2 font-medium text-slate-600">Less</th>
-                    <th className="text-right px-3 py-2 font-medium text-slate-600">Net WT</th>
-                    <th className="px-3 py-2 w-10"></th>
+                    <th className="text-center font-medium text-slate-500" title="Sr. No.">Sr</th>
+                    <th className="text-right font-medium text-slate-500">Gross WT</th>
+                    <th className="text-right font-medium text-slate-500">Less</th>
+                    <th className="text-right font-medium text-slate-500">Net WT</th>
+                    <th className="text-center font-medium text-slate-500" title="Remove box">Del</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(detail.lines || []).map((l) => (
-                    <tr key={l.id} className="border-t hover:bg-gray-50">
-                      <td className="px-3 py-2 text-center text-slate-500">{l.sr_no}</td>
-                      <td className="px-3 py-2 text-right font-medium">{fmtWt(l.gross_wt)}</td>
-                      <td className="px-3 py-2 text-right text-slate-600">{fmtWt(l.less)}</td>
-<td className="px-3 py-2 text-right font-semibold">{l.gross_wt === '' || l.gross_wt == null ? '—' : fmtWt(l.net_wt)}</td>
-                      <td className="px-3 py-2 text-right">
-                        <button
-                          onClick={() => deleteWeightInline(l)}
-                          disabled={lineBusy}
-                          title={`Remove box ${l.sr_no}`}
-                          className="p-1 text-slate-400 hover:text-red-500 disabled:opacity-40"
-                        >
-                          <Trash2 size={15} />
-                        </button>
+                    <tr key={l.id} className="hover:bg-slate-50">
+                      <td className="text-center text-slate-500">{l.sr_no}</td>
+                      <td className="pl-val" title={fmtWt(l.gross_wt)}>{fmtWt(l.gross_wt)}</td>
+                      <td className="pl-val" title={fmtWt(l.less)}>{fmtWt(l.less)}</td>
+                      <td className="pl-net" title={fmtWt(l.net_wt)}>
+                        {l.gross_wt === '' || l.gross_wt == null ? '—' : fmtWt(l.net_wt)}
+                      </td>
+                      <td>
+                        <div className="pl-actions">
+                          <button onClick={() => deleteWeightInline(l)} disabled={lineBusy}
+                            title={`Remove box ${l.sr_no}`} aria-label={`Remove box ${l.sr_no}`}
+                            className="pl-act-btn hover:bg-red-50 hover:text-red-500 disabled:opacity-40">
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
                   {(detail.lines || []).length === 0 && (
-                    <tr className="border-t"><td colSpan={5} className="px-3 py-6 text-center text-slate-400 text-xs">No weights yet — add the first box below.</td></tr>
+                    <tr><td colSpan={5} className="pl-empty">No weights yet — add the first box below.</td></tr>
                   )}
                 </tbody>
                 <tfoot>
-                  <tr className="border-t-2 bg-gray-50 font-semibold">
-                    <td className="px-3 py-2 text-center text-slate-500">Σ</td>
-                    <td className="px-3 py-2 text-right">{fmtWt(detail.total_gross_wt)}</td>
-                    <td className="px-3 py-2 text-right">{fmtWt(detail.total_less)}</td>
-                    <td className="px-3 py-2 text-right">{fmtWt(detail.total_net_wt)}</td>
+                  <tr>
+                    <td className="text-center text-slate-500" title="Total">Σ</td>
+                    <td className="pl-val" title={fmtWt(detail.total_gross_wt)}>{fmtWt(detail.total_gross_wt)}</td>
+                    <td className="pl-val" title={fmtWt(detail.total_less)}>{fmtWt(detail.total_less)}</td>
+                    <td className="pl-net" title={fmtWt(detail.total_net_wt)}>{fmtWt(detail.total_net_wt)}</td>
                     <td></td>
                   </tr>
-                  <tr className="border-t border-dashed bg-slate-50/60">
-                    <td className="px-3 py-2 text-slate-400 text-xs font-medium whitespace-nowrap">+ Add</td>
-                    <td className="px-3 py-2">
-                      <input
-                        ref={addRowGrossRef}
-                        type="number"
-                        step="0.001"
-                        min="0"
+                  <tr>
+                    <td className="text-center text-slate-500" title="Add box">+</td>
+                    <td>
+                      <input ref={addRowGrossRef} type="number" step="0.001" min="0"
                         value={addRow.gross_wt}
                         onChange={(e) => setAddRow({ ...addRow, gross_wt: e.target.value })}
                         onKeyDown={(e) => { if (e.key === 'Enter') addWeightInline() }}
-                        placeholder="Gross"
-                        className="input w-full text-right py-1.5"
-                      />
+                        placeholder="Gross" title="Gross WT" className="pl-input w-full" />
                     </td>
-                    <td className="px-3 py-2">
-                      <input
-                        type="number"
-                        step="0.001"
-                        min="0"
-                        value={addRow.less}
+                    <td>
+                      <input type="number" step="0.001" min="0" value={addRow.less}
                         onChange={(e) => setAddRow({ ...addRow, less: e.target.value })}
                         onKeyDown={(e) => { if (e.key === 'Enter') addWeightInline() }}
-                        placeholder="Less"
-                        className="input w-full text-right py-1.5"
-                      />
+                        placeholder="Less" title="Less" className="pl-input w-full" />
                     </td>
-                    <td className="px-3 py-2 text-right font-semibold text-slate-400">{addRow.gross_wt === '' || addRow.gross_wt == null ? '—' : fmtWt(addRowNet())}</td>
-                    <td className="px-3 py-2 text-right">
-                      <button
-                        onClick={addWeightInline}
-                        disabled={lineBusy}
-                        title="Add weight"
-                        className="btn btn-sm btn-primary inline-flex items-center gap-1"
-                      >
-                        <Plus size={14} /> Add
+                    <td className="pl-net" title={addRow.gross_wt === '' || addRow.gross_wt == null ? '' : fmtWt(addRowNet())}>
+                      {addRow.gross_wt === '' || addRow.gross_wt == null ? '—' : fmtWt(addRowNet())}
+                    </td>
+                    <td>
+                      <button onClick={addWeightInline} disabled={lineBusy} title="Add weight"
+                        className="pl-add-btn">
+                        <Plus size={12} /> Add
                       </button>
                     </td>
                   </tr>
